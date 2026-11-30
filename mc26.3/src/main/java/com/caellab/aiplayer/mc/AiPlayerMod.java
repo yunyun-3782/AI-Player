@@ -364,7 +364,7 @@ public final class AiPlayerMod implements ModInitializer {
         }
         sb.append("\n外部通道：");
         if (BRIDGE != null && BRIDGE.isRunning()) {
-            sb.append("http://").append(BRIDGE.address()).append("/tools?token=").append(BRIDGE.token());
+            sb.append("http://").append(BRIDGE.address()).append("/tools（token 用 /aiplayer bridge token 查看）");
             sb.append("\nMCP：http://").append(BRIDGE.address()).append("/mcp");
             sb.append("\nWebSocket：ws://").append(BRIDGE.address()).append("/ws");
         } else {

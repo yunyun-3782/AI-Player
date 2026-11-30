@@ -28,7 +28,7 @@ public final class AiPlayerCommand {
                                     return 1;
                                 }))
                         .then(Commands.literal("spawn")
-                                .requires(source -> source.hasPermission(2))
+                                .requires(AiPlayerCommand::canUse)
                                 .executes(context -> spawn(context.getSource())))
                         .then(Commands.literal("remove")
                                 .executes(context -> {
@@ -47,7 +47,7 @@ public final class AiPlayerCommand {
                                             return 1;
                                         })))
                         .then(Commands.literal("name")
-                                .requires(source -> source.hasPermission(2))
+                                .requires(AiPlayerCommand::canUse)
                                 .then(Commands.argument("name", StringArgumentType.word())
                                         .executes(context -> {
                                             String name = StringArgumentType.getString(context, "name").trim();
@@ -62,7 +62,7 @@ public final class AiPlayerCommand {
                                             return 1;
                                         })))
                         .then(Commands.literal("prompt")
-                                .requires(source -> source.hasPermission(2))
+                                .requires(AiPlayerCommand::canUse)
                                 .executes(context -> {
                                     AiConfig config = AiConfig.get();
                                     String custom = config.systemPrompt == null ? "" : config.systemPrompt.trim();
@@ -92,11 +92,11 @@ public final class AiPlayerCommand {
                                             return 1;
                                         })))
                         .then(Commands.literal("vision")
-                                .requires(source -> source.hasPermission(2))
+                                .requires(AiPlayerCommand::canUse)
                                 .executes(context -> {
                                     AiConfig config = AiConfig.get();
                                     say(context.getSource(), "图片输入：" + (config.vision ? "开" : "关")
-                                            + "。只有支持图片的模型才该打开（DeepSeek 文本模型保持关闭）");
+                                            + "。切换预设模型会自动同步，纯文本模型请手动关掉");
                                     return 1;
                                 })
                                 .then(Commands.literal("on").executes(context -> {
@@ -114,7 +114,7 @@ public final class AiPlayerCommand {
                                     return 1;
                                 })))
                         .then(Commands.literal("autonomy")
-                                .requires(source -> source.hasPermission(2))
+                                .requires(AiPlayerCommand::canUse)
                                 .executes(context -> {
                                     AiConfig config = AiConfig.get();
                                     say(context.getSource(), "自主行动：" + (config.autonomy ? "开" : "关")
@@ -137,7 +137,7 @@ public final class AiPlayerCommand {
                                     return 1;
                                 })))
                         .then(Commands.literal("key")
-                                .requires(source -> source.hasPermission(2))
+                                .requires(AiPlayerCommand::canUse)
                                 .then(Commands.argument("key", StringArgumentType.greedyString())
                                         .executes(context -> {
                                             AiConfig config = AiConfig.get();
@@ -147,7 +147,15 @@ public final class AiPlayerCommand {
                                             return 1;
                                         })))
                         .then(Commands.literal("provider")
-                                .requires(source -> source.hasPermission(2))
+                                .requires(AiPlayerCommand::canUse)
+                                .executes(context -> {
+                                    say(context.getSource(), "供应商预设（/aiplayer provider <id> 切换）：");
+                                    for (Provider provider : Providers.ALL) {
+                                        say(context.getSource(), provider.id() + " — " + provider.name()
+                                                + (provider.models().isEmpty() ? "" : "，默认 " + provider.models().get(0).id()));
+                                    }
+                                    return 1;
+                                })
                                 .then(Commands.argument("id", StringArgumentType.word())
                                         .suggests((context, builder) -> {
                                             for (String id : Providers.ids()) {
@@ -167,25 +175,51 @@ public final class AiPlayerCommand {
                                             config.wire = provider.wire();
                                             config.baseUrl = provider.baseUrl();
                                             if (!provider.models().isEmpty()) {
-                                                config.model = provider.models().get(0).id();
+                                                Provider.ModelInfo first = provider.models().get(0);
+                                                config.model = first.id();
+                                                config.vision = first.vision();
                                             }
                                             config.save();
                                             say(context.getSource(), "已切换供应商：" + provider.name()
-                                                    + "，模型 " + config.model + "，Key " + config.maskedKey());
+                                                    + "，模型 " + config.model
+                                                    + "（图片输入：" + (config.vision ? "开" : "关") + "）"
+                                                    + "，Key " + config.maskedKey());
                                             return 1;
                                         })))
                         .then(Commands.literal("model")
-                                .requires(source -> source.hasPermission(2))
+                                .requires(AiPlayerCommand::canUse)
+                                .executes(context -> {
+                                    AiConfig config = AiConfig.get();
+                                    Provider provider = Providers.find(config.provider);
+                                    say(context.getSource(), "当前 " + (provider == null ? config.provider : provider.name())
+                                            + "，模型 " + config.model
+                                            + "（图片输入：" + (config.vision ? "开" : "关") + "）");
+                                    if (provider != null) {
+                                        for (Provider.ModelInfo info : provider.models()) {
+                                            say(context.getSource(), (info.id().equals(config.model) ? "* " : "  ")
+                                                    + info.id() + " — " + info.name() + "，" + info.note()
+                                                    + (info.vision() ? "（支持图片）" : ""));
+                                        }
+                                    }
+                                    say(context.getSource(), "换模型：/aiplayer model <id>，预设模型会自动同步图片开关");
+                                    return 1;
+                                })
                                 .then(Commands.argument("model", StringArgumentType.greedyString())
                                         .executes(context -> {
                                             AiConfig config = AiConfig.get();
                                             config.model = StringArgumentType.getString(context, "model").trim();
+                                            Provider.ModelInfo info = Providers.findModel(config.provider, config.model);
+                                            if (info != null) {
+                                                config.vision = info.vision();
+                                            }
                                             config.save();
-                                            say(context.getSource(), "模型已设为 " + config.model);
+                                            say(context.getSource(), "模型已设为 " + config.model
+                                                    + "（图片输入：" + (config.vision ? "开" : "关") + "）"
+                                                    + (info == null ? "；预设里没这个 id，图片开关请用 /aiplayer vision 手动定" : ""));
                                             return 1;
                                         })))
                         .then(Commands.literal("baseurl")
-                                .requires(source -> source.hasPermission(2))
+                                .requires(AiPlayerCommand::canUse)
                                 .then(Commands.argument("url", StringArgumentType.greedyString())
                                         .executes(context -> {
                                             AiConfig config = AiConfig.get();
@@ -195,13 +229,13 @@ public final class AiPlayerCommand {
                                             return 1;
                                         })))
                         .then(Commands.literal("status")
-                                .requires(source -> source.hasPermission(2))
+                                .requires(AiPlayerCommand::canUse)
                                 .executes(context -> {
                                     say(context.getSource(), AiPlayerMod.settingsSummary());
                                     return 1;
                                 }))
                         .then(Commands.literal("bridge")
-                                .requires(source -> source.hasPermission(2))
+                                .requires(AiPlayerCommand::canUse)
                                 .then(Commands.literal("token")
                                         .executes(context -> {
                                             AiConfig config = AiConfig.get();
@@ -221,6 +255,16 @@ public final class AiPlayerCommand {
                 ));
     }
 
+    /**
+     * 单人/局域网（非专用服务器）所有命令直接可用，不管有没有 OP；
+     * 专用服务器仍然只给 OP。之前一律要求权限 2，单人没开作弊时
+     * spawn 节点会被 Brigadier 藏掉，报“错误的命令参数”。
+     */
+    private static boolean canUse(CommandSourceStack source) {
+        MinecraftServer server = source.getServer();
+        return server != null && (!server.isDedicatedServer() || source.hasPermission(2));
+    }
+
     private static int spawn(CommandSourceStack source) {
         MinecraftServer server = source.getServer();
         ServerPlayer player = source.getPlayer();
@@ -238,11 +282,14 @@ public final class AiPlayerCommand {
         say(source, "say <文字> — 让 AI 玩家做事或说话");
         say(source, "name <名字> — 给 AI 玩家改名（1~16 字，在线立即生效）");
         say(source, "prompt [文字|reset] — 自定义系统提示词（支持 {bot}、{state}）");
-        say(source, "vision on|off — 模型是否支持图片输入（DeepSeek 文本模型请关）");
-        say(source, "status — 查看模型、Bot、外部通道状态（管理员）");
-        say(source, "autonomy on|off — 自主行动开关（管理员）");
-        say(source, "key <Key> / provider <id> / model <名> / baseurl <URL> — 模型配置（管理员）");
-        say(source, "bridge token|restart — 外部通道 token / 重启（管理员）");
+        say(source, "vision [on|off] — 图片输入开关；切换预设模型时会自动同步");
+        say(source, "status — 查看模型、Bot、外部通道状态");
+        say(source, "autonomy on|off — 自主行动开关");
+        say(source, "provider [id] — 列出/切换供应商预设（DeepSeek、OpenAI、Anthropic、Gemini、Kimi、GLM、千问、xAI、Mistral、Groq、硅基流动、OpenRouter）");
+        say(source, "model [id] — 列出当前供应商的预设模型，或直接换模型");
+        say(source, "key <Key> / baseurl <URL> — 设置 Key / 自定义地址");
+        say(source, "bridge token|restart — 外部通道 token / 重启");
+        say(source, "权限：单人/局域网所有命令可用；专用服务器需要 OP");
         say(source, "外部接入：POST /ask {text}、POST /mcp（MCP）、GET /tools、POST /call、WS /ws");
         say(source, "可用能力：截图、移动、挖掘、放置、攻击、背包、装备、进食、丢弃、使用物品、观察实体、idle 休眠…");
         say(source, "配置文件 config/aiplayer.json：autoSpawn / invulnerable / autonomy / vision / systemPrompt / botName");

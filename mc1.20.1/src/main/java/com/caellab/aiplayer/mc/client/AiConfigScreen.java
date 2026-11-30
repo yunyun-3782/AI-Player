@@ -9,6 +9,8 @@ import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 
+import java.util.List;
+
 /**
  * 游戏内设置：按 K 打开。单机/局域网直接改同一份 config/aiplayer.json。
  */
@@ -46,10 +48,14 @@ public final class AiConfigScreen extends Screen {
         baseUrlField.setValue(config.baseUrl == null ? "" : config.baseUrl);
         this.addRenderableWidget(baseUrlField);
 
-        modelField = new EditBox(this.font, cx - 150, 138, 300, 20, Component.literal("模型"));
+        modelField = new EditBox(this.font, cx - 150, 138, 220, 20, Component.literal("模型"));
         modelField.setMaxLength(200);
         modelField.setValue(config.model == null ? "" : config.model);
         this.addRenderableWidget(modelField);
+
+        this.addRenderableWidget(Button.builder(Component.literal("下个模型"), button -> cycleModel())
+                .bounds(cx + 75, 138, 75, 20)
+                .build());
 
         keyField = new EditBox(this.font, cx - 150, 172, 300, 20, Component.literal("API Key"));
         keyField.setMaxLength(500);
@@ -76,7 +82,9 @@ public final class AiConfigScreen extends Screen {
         config.wire = provider.wire();
         config.baseUrl = provider.baseUrl();
         if (!provider.models().isEmpty()) {
-            config.model = provider.models().get(0).id();
+            Provider.ModelInfo first = provider.models().get(0);
+            config.model = first.id();
+            config.vision = first.vision();
         }
         baseUrlField.setValue(config.baseUrl == null ? "" : config.baseUrl);
         modelField.setValue(config.model == null ? "" : config.model);
@@ -84,11 +92,33 @@ public final class AiConfigScreen extends Screen {
         providerButton.setMessage(Component.literal(providerLabel()));
     }
 
+    private void cycleModel() {
+        List<Provider.ModelInfo> models = Providers.ALL.get(providerIndex).models();
+        if (models.isEmpty()) {
+            return;
+        }
+        String current = modelField.getValue().trim();
+        int index = -1;
+        for (int i = 0; i < models.size(); i++) {
+            if (models.get(i).id().equals(current)) {
+                index = i;
+                break;
+            }
+        }
+        Provider.ModelInfo next = models.get((index + 1) % models.size());
+        modelField.setValue(next.id());
+        config.vision = next.vision();
+    }
+
     private void save() {
         String name = nameField.getValue().trim();
         config.botName = name.isEmpty() ? "AI" : name;
         config.baseUrl = baseUrlField.getValue().trim();
         config.model = modelField.getValue().trim();
+        Provider.ModelInfo info = Providers.findModel(config.provider, config.model);
+        if (info != null) {
+            config.vision = info.vision();
+        }
         config.setApiKey(keyField.getValue());
         config.save();
         this.onClose();
@@ -103,7 +133,7 @@ public final class AiConfigScreen extends Screen {
         graphics.drawString(this.font, "Base URL", cx - 150, 92, 0xA0A0A0, false);
         graphics.drawString(this.font, "模型", cx - 150, 126, 0xA0A0A0, false);
         graphics.drawString(this.font, "API Key", cx - 150, 160, 0xA0A0A0, false);
-        graphics.drawString(this.font, "Key/名字只存本机；提示词和图片开关用 /aiplayer prompt|vision", cx - 150, 226, 0x808080, false);
+        graphics.drawString(this.font, "图片输入：" + (config.vision ? "开" : "关") + "（随预设模型自动同步）", cx - 150, 226, 0x808080, false);
         super.render(graphics, mouseX, mouseY, partialTick);
     }
 

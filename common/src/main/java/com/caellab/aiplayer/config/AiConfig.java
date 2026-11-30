@@ -29,7 +29,7 @@ public final class AiConfig {
     public String provider = "deepseek";
     public String wire = "openai";
     public String baseUrl = "https://api.deepseek.com";
-    public String model = "deepseek-chat";
+    public String model = "deepseek-flash";
     /** 按供应商分别存 key，切换供应商不会把别家的 key 冲掉。 */
     public Map<String, String> keys = new LinkedHashMap<>();
     public double temperature = 0.7;
@@ -38,8 +38,8 @@ public final class AiConfig {
     public String botName = "AI";
     /** 自定义系统提示词。空 = 用内置模板；支持 {bot} 和 {state} 占位符。 */
     public String systemPrompt = "";
-    /** 当前模型是否支持图片输入。DeepSeek 文本模型请关掉，否则截图会报错。 */
-    public boolean vision = false;
+    /** 当前模型是否支持图片输入。纯文本模型（如 deepseek-v4-pro）请关掉，否则截图会报错。 */
+    public boolean vision = true;
     public boolean autoRespond = true;
     /** 开服就自动生成一个 AI 玩家。 */
     public boolean autoSpawn = true;
@@ -97,6 +97,16 @@ public final class AiConfig {
     private AiConfig sanitized() {
         if (provider == null || provider.isBlank()) provider = "deepseek";
         if (wire == null || wire.isBlank()) wire = "openai";
+        // 旧配置里的 DeepSeek 模型名已经在 2026-07 下线，顺手迁到现行 id
+        if ("deepseek".equals(provider)) {
+            if ("deepseek-chat".equals(model)) {
+                model = "deepseek-flash";
+                vision = true;
+            } else if ("deepseek-reasoner".equals(model)) {
+                model = "deepseek-v4-pro";
+                vision = false;
+            }
+        }
         if (keys == null) keys = new LinkedHashMap<>();
         if (bridge == null) bridge = new Bridge();
         if (bridge.host == null || bridge.host.isBlank()) bridge.host = "127.0.0.1";
