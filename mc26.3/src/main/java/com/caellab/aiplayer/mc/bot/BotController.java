@@ -10,11 +10,16 @@ import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.NeutralMob;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.monster.Enemy;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.food.FoodProperties;
 import net.minecraft.world.item.BlockItem;
@@ -29,6 +34,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -74,6 +80,7 @@ public final class BotController {
     private ItemStack eatStack = ItemStack.EMPTY;
     private int eatTicks;
     private CompletableFuture<String> eatFuture;
+    private CompletableFuture<String> collectFuture;
 
     private final List<WaitTask> waits = new ArrayList<>();
     private final List<DelayTask> delays = new ArrayList<>();
@@ -111,6 +118,13 @@ public final class BotController {
         closed = true;
         failMove("AI 玩家已移除");
         failMine("AI 玩家已移除");
+        if (collectFuture != null) {
+            collectFuture.completeExceptionally(new IllegalStateException("AI 玩家已移除"));
+            collectFuture = null;
+        }
+        if (eatFuture != null) {
+            finishEat("AI 玩家已移除");
+        }
         for (WaitTask task : waits) {
             task.future.completeExceptionally(new IllegalStateException("AI 玩家已移除"));
         }
@@ -590,6 +604,156 @@ public final class BotController {
         mineBreakStage = -1;
     }
 
+    // ------------------------------------------------------------------
+    // 连续采集：一次工具调用干完一整件事
+    // ------------------------------------------------------------------
+
+    /** 连着挖同一种方块，中间自己走过去。挖一格就回模型问一次太慢了，这个走 Java 循环。 */
+    public CompletableFuture<String> collect(String block, int count, int radius) {
+        if (closed) {
+            return failed("AI 玩家已移除");
+        }
+        if (block == null || block.isBlank()) {
+            return failed("要给一个方块 id");
+        }
+        String target = normalize(block);
+        int want = Math.max(1, Math.min(16, count));
+        int r = Math.max(4, Math.min(20, radius));
+        if (collectFuture != null) {
+            collectFuture.completeExceptionally(new IllegalStateException("被新的采集任务打断"));
+            collectFuture = null;
+        }
+        CompletableFuture<String> future = new CompletableFuture<>();
+        collectFuture = future;
+        collectStep(future, target, want, 0, r);
+        return future;
+    }
+
+    private void collectStep(CompletableFuture<String> future, String target, int want, int done, int radius) {
+        if (collectFuture != future) {
+            return;
+        }
+        if (closed) {
+            finishCollect(future, done, target, "AI 玩家已移除");
+            return;
+        }
+        if (done >= want) {
+            finishCollect(future, done, target, null);
+            return;
+        }
+        BlockPos next = findVisibleBlock(target, radius);
+        if (next == null) {
+            finishCollect(future, done, target, done == 0 ? "附近没有能挖到的" : "附近没有了");
+            return;
+        }
+        if (bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(next)) > MINE_APPROACH_SQR) {
+            BlockPos hop = hopToward(next);
+            if (hop == null) {
+                finishCollect(future, done, target, "走不过去");
+                return;
+            }
+            moveTo(hop.getX(), hop.getY(), hop.getZ()).whenComplete((message, error) -> {
+                if (error != null) {
+                    finishCollect(future, done, target, "走不过去");
+                } else {
+                    collectStep(future, target, want, done, radius);
+                }
+            });
+            return;
+        }
+        mine(next).whenComplete((message, error) -> {
+            if (error != null) {
+                finishCollect(future, done, target, "挖不动了：" + rootMessage(error));
+            } else {
+                collectStep(future, target, want, done + 1, radius);
+            }
+        });
+    }
+
+    private void finishCollect(CompletableFuture<String> future, int done, String target, String note) {
+        if (collectFuture == future) {
+            collectFuture = null;
+        }
+        String name = target.replace("minecraft:", "");
+        String text = done == 0 ? "一个 " + name + " 都没挖到" : "挖到 " + done + " 个 " + name;
+        if (note != null) {
+            text += "（" + note + "）";
+        }
+        future.complete(text);
+    }
+
+    private static String rootMessage(Throwable error) {
+        Throwable current = error;
+        while (current.getCause() != null && current.getCause() != current) {
+            current = current.getCause();
+        }
+        return current.getMessage() == null ? current.getClass().getSimpleName() : current.getMessage();
+    }
+
+    /** 找最近的一个「看得见」的目标方块，看不见的不算，省得像在隔空挖。 */
+    private BlockPos findVisibleBlock(String target, int radius) {
+        ServerLevel level = bot.level();
+        BlockPos center = bot.blockPosition();
+        Vec3 eye = bot.getEyePosition();
+        List<BlockPos> hits = new ArrayList<>();
+        int minY = Math.max(level.getMinY(), center.getY() - radius);
+        int maxY = Math.min(level.getMaxY() - 1, center.getY() + radius);
+        for (int x = center.getX() - radius; x <= center.getX() + radius; x++) {
+            for (int z = center.getZ() - radius; z <= center.getZ() + radius; z++) {
+                for (int y = minY; y <= maxY; y++) {
+                    BlockPos pos = new BlockPos(x, y, z);
+                    BlockState state = level.getBlockState(pos);
+                    if (state.isAir()) {
+                        continue;
+                    }
+                    if (!BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString().equals(target)) {
+                        continue;
+                    }
+                    hits.add(pos);
+                }
+            }
+        }
+        hits.sort(Comparator.comparingDouble(pos -> pos.distSqr(center)));
+        int checked = 0;
+        for (BlockPos pos : hits) {
+            if (++checked > 48) {
+                break;
+            }
+            if (hasLineOfSight(eye, pos)) {
+                return pos;
+            }
+        }
+        return null;
+    }
+
+    /** 离目标还太远时先挪一步，挑一个「更靠近目标」且走得到的落脚点。 */
+    private BlockPos hopToward(BlockPos target) {
+        BlockPos origin = bot.blockPosition();
+        double best = origin.distSqr(target);
+        List<BlockPos> candidates = new ArrayList<>();
+        for (int dx = -6; dx <= 6; dx++) {
+            for (int dz = -6; dz <= 6; dz++) {
+                for (int dy = -2; dy <= 2; dy++) {
+                    BlockPos pos = origin.offset(dx, dy, dz);
+                    if (pos.equals(origin) || !isWalkable(pos)) {
+                        continue;
+                    }
+                    if (pos.distSqr(target) < best) {
+                        candidates.add(pos);
+                    }
+                }
+            }
+        }
+        candidates.sort(Comparator.comparingDouble(pos -> pos.distSqr(target)));
+        for (int i = 0; i < Math.min(6, candidates.size()); i++) {
+            BlockPos pos = candidates.get(i);
+            if (findPath(origin, pos) != null) {
+                return pos;
+            }
+        }
+        return null;
+    }
+
     public String place(int x, int y, int z, String item) {
         if (closed) {
             return "AI 玩家已移除";
@@ -727,6 +891,11 @@ public final class BotController {
         }
         if (eatFuture != null) {
             finishEat("吃东西被打断");
+            stopped = true;
+        }
+        if (collectFuture != null) {
+            collectFuture.completeExceptionally(new IllegalStateException("被 stop 取消"));
+            collectFuture = null;
             stopped = true;
         }
         return stopped ? "已停止当前动作" : "当前没有正在进行的动作";
@@ -879,21 +1048,91 @@ public final class BotController {
         if (entities.isEmpty()) {
             return "半径 " + r + " 内没有活物";
         }
-        StringBuilder sb = new StringBuilder("半径 ").append(r).append(" 内的活物：");
+        StringBuilder sb = new StringBuilder("半径 ").append(r + " 内的活物：");
         int limit = Math.min(20, entities.size());
         for (int i = 0; i < limit; i++) {
             LivingEntity entity = entities.get(i);
-            sb.append("\n- ").append(BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()))
-                    .append("「").append(entity.getName().getString()).append("」 距 ")
-                    .append(fmt(Math.sqrt(entity.distanceToSqr(bot)))).append(" 格，生命 ")
-                    .append(fmt(entity.getHealth())).append("/").append(fmt(entity.getMaxHealth()))
-                    .append(" @ (").append(entity.getBlockX()).append(", ").append(entity.getBlockY())
+            sb.append("\n- [").append(kindOf(entity)).append("] ").append(shortType(entity.getType()))
+                    .append(" 距 ").append(fmt(Math.sqrt(entity.distanceToSqr(bot)))).append(" 格，生命 ")
+                    .append(fmt(entity.getHealth())).append("/").append(fmt(entity.getMaxHealth()));
+            if (entity instanceof Mob mob && mob.getTarget() == bot) {
+                sb.append("，正在攻击你");
+            }
+            sb.append(" @ (").append(entity.getBlockX()).append(", ").append(entity.getBlockY())
                     .append(", ").append(entity.getBlockZ()).append(")");
         }
         if (entities.size() > limit) {
             sb.append("\n……还有 ").append(entities.size() - limit).append(" 个");
         }
         return sb.toString();
+    }
+
+    /** 敌对 / 中立 / 玩家 / 友好。原版 Enemy 标记的是会主动打的怪（含僵尸猪灵这类）。 */
+    private static String kindOf(LivingEntity entity) {
+        if (entity instanceof ServerPlayer) {
+            return "玩家";
+        }
+        if (entity instanceof Enemy) {
+            return "敌对";
+        }
+        if (entity instanceof NeutralMob) {
+            return "中立";
+        }
+        return "友好";
+    }
+
+    /** 每轮都注入的附近情况，短的，够模型判断要不要先跑/先打。 */
+    private String nearbySummary() {
+        List<LivingEntity> entities = bot.level().getEntitiesOfClass(LivingEntity.class,
+                bot.getBoundingBox().inflate(16),
+                entity -> entity != bot && entity.isAlive() && !entity.isSpectator());
+        if (entities.isEmpty()) {
+            return "附近 16 格：没有活物";
+        }
+        entities.sort(Comparator.comparingDouble(entity -> entity.distanceToSqr(bot)));
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        Map<String, List<String>> samples = new LinkedHashMap<>();
+        for (String kind : List.of("敌对", "中立", "玩家", "友好")) {
+            counts.put(kind, 0);
+            samples.put(kind, new ArrayList<>());
+        }
+        for (LivingEntity entity : entities) {
+            String kind = kindOf(entity);
+            counts.merge(kind, 1, Integer::sum);
+            List<String> sample = samples.get(kind);
+            if (sample == null || sample.size() >= 4) {
+                continue;
+            }
+            StringBuilder item = new StringBuilder(shortType(entity.getType()))
+                    .append(fmt(Math.sqrt(entity.distanceToSqr(bot)))).append("格");
+            if (entity instanceof Mob mob && mob.getTarget() == bot) {
+                item.append("·正打你");
+            }
+            sample.add(item.toString());
+        }
+        StringBuilder sb = new StringBuilder("附近 16 格：");
+        boolean any = false;
+        for (String kind : counts.keySet()) {
+            int count = counts.get(kind);
+            if (count == 0) {
+                continue;
+            }
+            if (any) {
+                sb.append("；");
+            }
+            any = true;
+            sb.append(kind).append(' ').append(count).append("（")
+                    .append(String.join("、", samples.get(kind)));
+            if (count > samples.get(kind).size()) {
+                sb.append("……");
+            }
+            sb.append("）");
+        }
+        return any ? sb.toString() : "附近 16 格：没有活物";
+    }
+
+    private static String shortType(net.minecraft.world.entity.EntityType<?> type) {
+        return BuiltInRegistries.ENTITY_TYPE.getKey(type).toString().replace("minecraft:", "");
     }
 
     private void dropStack(ItemStack stack) {
@@ -929,8 +1168,28 @@ public final class BotController {
                 .append("，维度 ").append(bot.level().dimension().identifier())
                 .append("，").append(bot.level().canSeeSkyFromBelowWater(bot.blockPosition()) ? "露天" : "有遮挡")
                 .append("，生命 ").append(fmt(bot.getHealth())).append("/").append(fmt(bot.getMaxHealth()))
-                .append("，饱食度 ").append(bot.getFoodData().getFoodLevel())
+                .append("，饱食度 ").append(bot.getFoodData().getFoodLevel()).append("/20")
+                .append("，护甲 ").append(bot.getArmorValue())
                 .append("，主手 ").append(itemId(bot.getMainHandItem()));
+        if (bot.isOnFire()) {
+            sb.append("，正在着火");
+        }
+        if (bot.isInWater()) {
+            sb.append("，在水里");
+        }
+        if (!bot.getActiveEffects().isEmpty()) {
+            sb.append("，状态效果：");
+            boolean firstEffect = true;
+            for (MobEffectInstance effect : bot.getActiveEffects()) {
+                if (!firstEffect) {
+                    sb.append("、");
+                }
+                firstEffect = false;
+                sb.append(BuiltInRegistries.MOB_EFFECT.getKey(effect.getEffect().value()).toString()
+                                .replace("minecraft:", ""))
+                        .append(' ').append(effect.getDuration() / 20).append("s");
+            }
+        }
         long dayTime = bot.level().getOverworldClockTime();
         long day = dayTime / 24000L;
         int clock = (int) ((dayTime % 24000L + 6000L) % 24000L);
@@ -958,6 +1217,7 @@ public final class BotController {
             }
         }
         sb.append("，附近玩家：").append(nearby.isEmpty() ? "无" : String.join("、", nearby));
+        sb.append("\n").append(nearbySummary());
         return sb.toString();
     }
 

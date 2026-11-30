@@ -53,6 +53,14 @@ public final class McTools {
                 args -> controller().mine(new net.minecraft.core.BlockPos(
                         intArg(args, "x"), intArg(args, "y"), intArg(args, "z")))));
 
+        registry.register(tool("collect_block", "连续挖同一种方块（砍树、挖矿脉就用它）。自己找、走过去、一格一格挖，最多 16 个，一次调用干完；比反复调 mine_block 快得多。", false,
+                schema(props(
+                        prop("block", "方块 id，例如 minecraft:oak_log"),
+                        prop("count", "整数，挖几个，默认 8，最多 16"),
+                        prop("radius", "整数，搜索半径，默认 12，最大 20")), "block"),
+                args -> controller().collect(strArg(args, "block", null),
+                        intArg(args, "count", 8), intArg(args, "radius", 12))));
+
         registry.register(tool("place_block", "在指定坐标放一个方块，默认用主手物品，也可以指定背包里的方块 item。要贴着已有方块放，不能悬空。", false,
                 schema(props(
                         prop("x", "整数，目标 x"),
