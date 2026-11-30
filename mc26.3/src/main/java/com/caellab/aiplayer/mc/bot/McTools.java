@@ -61,6 +61,13 @@ public final class McTools {
                 args -> controller().collect(strArg(args, "block", null),
                         intArg(args, "count", 8), intArg(args, "radius", 12))));
 
+        registry.register(tool("run_plan", "把一串动作写成脚本一次交出去，本地按顺序跑完，中途不用再等模型。一行一条指令："
+                        + "go x y z / mine x y z / collect 方块 [数量] [半径] / place x y z [方块] / attack [实体] / "
+                        + "look x y z / wait tick / say 文字 / eat / slot 0-8 / stop。"
+                        + "最多 32 行，某一步失败就停下并告诉你卡在哪。多步任务（砍木头→走回→放好）用它，别一格一格调。", false,
+                schema(props(prop("script", "多行脚本，一行一条指令")), "script"),
+                args -> controller().runPlan(strArg(args, "script", ""))));
+
         registry.register(tool("place_block", "在指定坐标放一个方块，默认用主手物品，也可以指定背包里的方块 item。要贴着已有方块放，不能悬空。", false,
                 schema(props(
                         prop("x", "整数，目标 x"),

@@ -35,6 +35,13 @@ public final class AiConfig {
     public double temperature = 0.7;
     public int maxTokens = 4096;
     public int maxToolRounds = 16;
+    /**
+     * 思考模式（DeepSeek 系）：auto = 第一轮先想、后面执行不想、聊天不想；on = 每轮都想；off = 全关。
+     * 关掉能明显变快，代价是复杂情况容易犯傻。
+     */
+    public String thinking = "auto";
+    /** 思考强度：high / max。 */
+    public String reasoningEffort = "high";
     public String botName = "AI";
     /** 自定义系统提示词。空 = 用内置模板；支持 {bot} 和 {state} 占位符。 */
     public String systemPrompt = "";
@@ -47,8 +54,6 @@ public final class AiConfig {
     public boolean invulnerable = false;
     /** 自主行动：没人说话时也自己看看世界、做点安全的小事。 */
     public boolean autonomy = true;
-    /** 反射层：被打了还手、血太少退开、饿了吃东西，这些不问模型直接做。 */
-    public boolean reflexes = true;
     public int autonomyIntervalSeconds = 20;
     public Bridge bridge = new Bridge();
 
@@ -116,6 +121,16 @@ public final class AiConfig {
         if (botName == null || botName.isBlank()) botName = "AI";
         if (botName.length() > 16) botName = botName.substring(0, 16);
         if (systemPrompt == null) systemPrompt = "";
+        if (thinking == null || thinking.isBlank()) thinking = "auto";
+        thinking = thinking.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!thinking.equals("auto") && !thinking.equals("on") && !thinking.equals("off")) {
+            thinking = "auto";
+        }
+        if (reasoningEffort == null || reasoningEffort.isBlank()) reasoningEffort = "high";
+        reasoningEffort = reasoningEffort.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!reasoningEffort.equals("high") && !reasoningEffort.equals("max")) {
+            reasoningEffort = "high";
+        }
         if (maxTokens < 256) maxTokens = 4096;
         if (maxToolRounds < 1) maxToolRounds = 16;
         if (autonomyIntervalSeconds < 5) autonomyIntervalSeconds = 5;

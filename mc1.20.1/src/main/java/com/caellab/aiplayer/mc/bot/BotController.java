@@ -52,6 +52,8 @@ public final class BotController {
     /** 挖之前允许自动走过去的距离上限。 */
     private static final double MINE_APPROACH_SQR = 8.0 * 8.0;
     private static final int EAT_TICKS = 32;
+    /** 一个计划最多多少步，防止模型写一屏把机器人锁死一整天。 */
+    private static final int MAX_PLAN_STEPS = 32;
     private static final DateTimeFormatter CLOCK_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
     private final MinecraftServer server;
@@ -79,19 +81,12 @@ public final class BotController {
     private int eatTicks;
     private CompletableFuture<String> eatFuture;
     private CompletableFuture<String> collectFuture;
+    private CompletableFuture<String> planFuture;
 
     private final List<WaitTask> waits = new ArrayList<>();
     private final List<DelayTask> delays = new ArrayList<>();
     private int tickCount;
     private boolean closed;
-
-    /** 反射层：不用问模型就该做的事（被打了还手、快死了跑、饿了吃）。 */
-    private static final int REFLEX_INTERVAL = 10;
-    private long reflexAttackAt;
-    private long reflexFleeAt;
-    private long reflexEatAt;
-    private String reflexNote;
-    private int reflexNoteTick = -1000;
 
     public BotController(MinecraftServer server, AiPlayerEntity bot) {
         this.server = server;
@@ -115,7 +110,6 @@ public final class BotController {
         tickMove();
         tickMine();
         tickEat();
-        tickReflex();
     }
 
     public void shutdown() {
@@ -128,6 +122,10 @@ public final class BotController {
         if (collectFuture != null) {
             collectFuture.completeExceptionally(new IllegalStateException("AI 玩家已移除"));
             collectFuture = null;
+        }
+        if (planFuture != null) {
+            planFuture.completeExceptionally(new IllegalStateException("AI 玩家已移除"));
+            planFuture = null;
         }
         if (eatFuture != null) {
             finishEat("AI 玩家已移除");
@@ -396,6 +394,136 @@ public final class BotController {
     }
 
     private record Neighbor(BlockPos pos, double cost) {
+    }
+
+    // ------------------------------------------------------------------
+    // 计划脚本：模型写一次，本地按顺序跑完
+    // ------------------------------------------------------------------
+
+    /** 一次调用把一串动作交给本地循环执行，中途不再回模型。 */
+    public CompletableFuture<String> runPlan(String script) {
+        if (closed) {
+            return failed("AI 玩家已移除");
+        }
+        if (script == null || script.isBlank()) {
+            return failed("计划是空的");
+        }
+        List<String> steps = new ArrayList<>();
+        for (String line : script.split("\n")) {
+            String trimmed = line.trim();
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                continue;
+            }
+            steps.add(trimmed);
+            if (steps.size() >= MAX_PLAN_STEPS) {
+                break;
+            }
+        }
+        if (steps.isEmpty()) {
+            return failed("计划里没有能执行的指令");
+        }
+        if (planFuture != null) {
+            planFuture.completeExceptionally(new IllegalStateException("被新的计划打断"));
+            planFuture = null;
+        }
+        CompletableFuture<String> future = new CompletableFuture<>();
+        planFuture = future;
+        planStep(future, steps, 0, new StringBuilder());
+        return future;
+    }
+
+    private void planStep(CompletableFuture<String> future, List<String> steps, int index, StringBuilder log) {
+        if (planFuture != future) {
+            return;
+        }
+        if (closed) {
+            finishPlan(future, log, "AI 玩家已移除");
+            return;
+        }
+        if (index >= steps.size()) {
+            finishPlan(future, log, null);
+            return;
+        }
+        // 步骤之间喘一口气，免得一串 place/say 全挤在同一帧
+        CompletableFuture<Void> gate = index == 0 ? CompletableFuture.completedFuture(null) : delay(2);
+        gate.whenComplete((ignored, gateError) -> {
+            if (planFuture != future) {
+                return;
+            }
+            String line = steps.get(index);
+            CompletableFuture<String> result;
+            try {
+                result = runPlanStep(line);
+            } catch (Throwable t) {
+                finishPlan(future, log, "第 " + (index + 1) + " 步「" + line + "」参数不对：" + rootMessage(t));
+                return;
+            }
+            result.whenComplete((message, error) -> {
+                if (error != null) {
+                    finishPlan(future, log, "第 " + (index + 1) + " 步「" + line + "」失败：" + rootMessage(error));
+                    return;
+                }
+                log.append(index + 1).append(". ").append(message).append('\n');
+                planStep(future, steps, index + 1, log);
+            });
+        });
+    }
+
+    private CompletableFuture<String> runPlanStep(String line) {
+        String[] parts = line.split("\\s+");
+        String command = parts[0].toLowerCase(Locale.ROOT);
+        return switch (command) {
+            case "go", "move", "walk" -> moveTo(number(parts, 1), number(parts, 2), number(parts, 3));
+            case "mine" -> mine(new BlockPos(number(parts, 1), number(parts, 2), number(parts, 3)));
+            case "collect" -> collect(word(parts, 1), intOr(parts, 2, 8), intOr(parts, 3, 12));
+            case "place" -> done(place(number(parts, 1), number(parts, 2), number(parts, 3), word(parts, 4)));
+            case "attack" -> done(attack(word(parts, 1), intOr(parts, 2, 4)));
+            case "look" -> done(lookAt(number(parts, 1), number(parts, 2), number(parts, 3)));
+            case "wait" -> waitTicks(intOr(parts, 1, 20));
+            case "say", "chat" -> done(sendChat(line.substring(command.length()).trim()));
+            case "eat" -> eat();
+            case "slot" -> done(selectSlot(intOr(parts, 1, 0)));
+            case "stop" -> done(stop());
+            default -> failed("看不懂这条指令：" + line);
+        };
+    }
+
+    private void finishPlan(CompletableFuture<String> future, StringBuilder log, String error) {
+        if (planFuture == future) {
+            planFuture = null;
+        }
+        String body = log.toString().trim();
+        if (error == null) {
+            future.complete(body.isEmpty() ? "计划跑完了" : "计划跑完了：\n" + body);
+            return;
+        }
+        future.complete("计划中断在" + error + (body.isEmpty() ? "" : "\n已完成：\n" + body));
+    }
+
+    private static int number(String[] parts, int index) {
+        if (parts.length <= index) {
+            throw new IllegalArgumentException("缺少数值参数 #" + index);
+        }
+        return Integer.parseInt(parts[index]);
+    }
+
+    private static String word(String[] parts, int index) {
+        return parts.length > index ? parts[index] : null;
+    }
+
+    private static int intOr(String[] parts, int index, int fallback) {
+        if (parts.length <= index) {
+            return fallback;
+        }
+        try {
+            return Integer.parseInt(parts[index]);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    private static CompletableFuture<String> done(String value) {
+        return CompletableFuture.completedFuture(value);
     }
 
     private static final class PathNode {
@@ -905,6 +1033,11 @@ public final class BotController {
             collectFuture = null;
             stopped = true;
         }
+        if (planFuture != null) {
+            planFuture.complete("计划被 stop 中止");
+            planFuture = null;
+            stopped = true;
+        }
         return stopped ? "已停止当前动作" : "当前没有正在进行的动作";
     }
 
@@ -1015,123 +1148,6 @@ public final class BotController {
         }
         eatStack = ItemStack.EMPTY;
         eatTicks = 0;
-    }
-
-    // ------------------------------------------------------------------
-    // 反射层：这些事不问模型
-    // ------------------------------------------------------------------
-
-    /**
-     * 待机时自己做的判断：被打了还手、血太少退开、饿了吃东西。
-     * 只在手上没活的时候动，不打断模型正在做的计划；做完记一笔，下一轮状态里模型能看见。
-     */
-    private void tickReflex() {
-        if (closed || tickCount % REFLEX_INTERVAL != 0 || !com.caellab.aiplayer.config.AiConfig.get().reflexes) {
-            return;
-        }
-        if (moving || mineFuture != null || collectFuture != null || eatFuture != null) {
-            return;
-        }
-        boolean hungry = bot.getFoodData().getFoodLevel() <= 6;
-        LivingEntity threat = nearestEnemy(6.0);
-        if (threat == null) {
-            if (hungry && tickCount - reflexEatAt > 200 && hasFood()) {
-                reflexEatAt = tickCount;
-                eat().whenComplete((message, error) -> {
-                    if (error == null && message != null && message.startsWith("吃了")) {
-                        noteReflex(message);
-                    }
-                });
-            }
-            return;
-        }
-        double distance = Math.sqrt(threat.distanceToSqr(bot));
-        boolean hunting = threat instanceof Mob mob && mob.getTarget() == bot;
-        float ratio = bot.getHealth() / bot.getMaxHealth();
-        if (hunting && distance <= 3.6 && bot.getAttackStrengthScale(0.5f) >= 0.9f) {
-            face(threat.getX(), threat.getEyeY(), threat.getZ());
-            bot.attack(threat);
-            bot.swing(InteractionHand.MAIN_HAND);
-            broadcastPosition();
-            noteReflex("被 " + shortType(threat.getType()) + " 打了，还了一下手");
-            return;
-        }
-        if (ratio <= 0.3f && tickCount - reflexFleeAt > 60) {
-            if (fleeFrom(threat)) {
-                reflexFleeAt = tickCount;
-                noteReflex("血太少了，先退开");
-            }
-            return;
-        }
-        if ((ratio < 0.6f || hungry) && tickCount - reflexEatAt > 200 && hasFood()) {
-            reflexEatAt = tickCount;
-            eat().whenComplete((message, error) -> {
-                if (error == null && message != null && message.startsWith("吃了")) {
-                    noteReflex(message);
-                }
-            });
-        }
-    }
-
-    private LivingEntity nearestEnemy(double radius) {
-        List<LivingEntity> enemies = bot.serverLevel().getEntitiesOfClass(LivingEntity.class,
-                bot.getBoundingBox().inflate(radius),
-                entity -> entity != bot && entity.isAlive() && !entity.isSpectator() && entity instanceof Enemy);
-        enemies.sort(Comparator.comparingDouble(entity -> entity.distanceToSqr(bot)));
-        return enemies.isEmpty() ? null : enemies.get(0);
-    }
-
-    private boolean hasFood() {
-        Inventory inventory = bot.getInventory();
-        for (int i = 0; i < inventory.getContainerSize(); i++) {
-            ItemStack stack = inventory.getItem(i);
-            if (!stack.isEmpty() && stack.isEdible()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /** 朝远离威胁的方向退几步；找不到路就算了，别原地抽搐。 */
-    private boolean fleeFrom(LivingEntity threat) {
-        BlockPos origin = bot.blockPosition();
-        double dx = bot.getX() - threat.getX();
-        double dz = bot.getZ() - threat.getZ();
-        double length = Math.sqrt(dx * dx + dz * dz);
-        if (length < 0.01) {
-            dx = 1;
-            dz = 0;
-            length = 1;
-        }
-        BlockPos far = origin.offset((int) Math.round(dx / length * 6), 0, (int) Math.round(dz / length * 6));
-        List<BlockPos> candidates = new ArrayList<>();
-        for (int ddx = -3; ddx <= 3; ddx++) {
-            for (int ddz = -3; ddz <= 3; ddz++) {
-                for (int ddy = -2; ddy <= 2; ddy++) {
-                    BlockPos pos = far.offset(ddx, ddy, ddz);
-                    if (isWalkable(pos)) {
-                        candidates.add(pos);
-                    }
-                }
-            }
-        }
-        candidates.sort(Comparator.comparingDouble(pos -> pos.distSqr(far)));
-        for (int i = 0; i < Math.min(5, candidates.size()); i++) {
-            BlockPos pos = candidates.get(i);
-            if (findPath(origin, pos) != null) {
-                moveTo(pos.getX(), pos.getY(), pos.getZ());
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private void noteReflex(String text) {
-        if (text == null || text.isBlank()) {
-            return;
-        }
-        reflexNote = text;
-        reflexNoteTick = tickCount;
     }
 
     /** 用主手物品（弓、药水、桶、打火石等），走原版使用逻辑。 */
@@ -1342,9 +1358,6 @@ public final class BotController {
         }
         sb.append("，附近玩家：").append(nearby.isEmpty() ? "无" : String.join("、", nearby));
         sb.append("\n").append(nearbySummary());
-        if (reflexNote != null && tickCount - reflexNoteTick < 200) {
-            sb.append("\n刚才自己做的：").append(reflexNote);
-        }
         return sb.toString();
     }
 

@@ -36,6 +36,15 @@ public final class LlmClient {
     }
 
     public CompletableFuture<LlmResponse> chat(String systemPrompt, List<ChatMessage> history, List<ToolSpec> tools) {
+        return chat(systemPrompt, history, tools, null);
+    }
+
+    /**
+     * thinking 为 null 时按配置（auto 视为开），TRUE/FALSE 强制开/关。
+     * 只有 DeepSeek 系接口认这个参数，别的供应商原样跳过。
+     */
+    public CompletableFuture<LlmResponse> chat(String systemPrompt, List<ChatMessage> history, List<ToolSpec> tools,
+                                               Boolean thinking) {
         AiConfig cfg;
         try {
             cfg = config.get();
@@ -48,9 +57,10 @@ public final class LlmClient {
         }
 
         boolean anthropic = "anthropic".equalsIgnoreCase(cfg.wire);
+        boolean think = resolveThinking(cfg, thinking);
         JsonObject body = anthropic
-                ? buildAnthropicBody(cfg, systemPrompt, List.copyOf(history), tools)
-                : buildOpenAiBody(cfg, systemPrompt, List.copyOf(history), tools);
+                ? buildAnthropicBody(cfg, systemPrompt, List.copyOf(history), tools, think)
+                : buildOpenAiBody(cfg, systemPrompt, List.copyOf(history), tools, think);
 
         HttpRequest.Builder builder = HttpRequest.newBuilder()
                 .uri(URI.create(endpoint(cfg)))
@@ -76,6 +86,28 @@ public final class LlmClient {
                 });
     }
 
+    /** DeepSeek 的思考开关；别的供应商不认，直接不开。 */
+    private static boolean resolveThinking(AiConfig cfg, Boolean thinking) {
+        if (!supportsThinking(cfg)) {
+            return false;
+        }
+        if (thinking != null) {
+            return thinking;
+        }
+        String mode = cfg.thinking == null ? "auto" : cfg.thinking.trim().toLowerCase(java.util.Locale.ROOT);
+        return !"off".equals(mode);
+    }
+
+    private static boolean supportsThinking(AiConfig cfg) {
+        String provider = cfg.provider == null ? "" : cfg.provider.toLowerCase(java.util.Locale.ROOT);
+        String base = cfg.baseUrl == null ? "" : cfg.baseUrl.toLowerCase(java.util.Locale.ROOT);
+        return provider.contains("deepseek") || base.contains("deepseek");
+    }
+
+    private static String effort(AiConfig cfg) {
+        return "max".equalsIgnoreCase(cfg.reasoningEffort == null ? "" : cfg.reasoningEffort.trim()) ? "max" : "high";
+    }
+
     private static String endpoint(AiConfig cfg) {
         String base = cfg.baseUrl == null ? "" : cfg.baseUrl.trim();
         while (base.endsWith("/")) {
@@ -95,7 +127,7 @@ public final class LlmClient {
     // ------------------------------------------------------------------
 
     private static JsonObject buildOpenAiBody(AiConfig cfg, String systemPrompt, List<ChatMessage> history,
-                                              List<ToolSpec> tools) {
+                                              List<ToolSpec> tools, boolean think) {
         JsonArray messages = new JsonArray();
         if (systemPrompt != null && !systemPrompt.isBlank()) {
             JsonObject system = new JsonObject();
@@ -138,6 +170,10 @@ public final class LlmClient {
                     } else {
                         json.addProperty("content", message.text);
                     }
+                    // 带 tools 的请求要求把历史思维链回传，不然上下文会断开
+                    if (!message.reasoning.isBlank()) {
+                        json.addProperty("reasoning_content", message.reasoning);
+                    }
                     if (!message.toolCalls.isEmpty()) {
                         JsonArray calls = new JsonArray();
                         for (ToolCall call : message.toolCalls) {
@@ -168,8 +204,13 @@ public final class LlmClient {
         body.addProperty("model", cfg.model);
         body.add("messages", messages);
         body.addProperty("temperature", clamp(cfg.temperature, 0.0, 2.0));
-        body.addProperty("max_tokens", cfg.maxTokens);
+        // 思考模式的思维链也算在 max_tokens 里，给太小会把正常回答挤没
+        body.addProperty("max_tokens", think ? Math.max(cfg.maxTokens, 8192) : cfg.maxTokens);
         body.addProperty("stream", false);
+        if (supportsThinking(cfg)) {
+            // none 关闭思考模式；thinking 模式下 temperature 不生效，留着也无害
+            body.addProperty("reasoning_effort", think ? effort(cfg) : "none");
+        }
         if (!tools.isEmpty()) {
             JsonArray toolArray = new JsonArray();
             for (ToolSpec tool : tools) {
@@ -206,7 +247,12 @@ public final class LlmClient {
                 calls.add(new ToolCall(id, name, arguments));
             }
         }
-        return new LlmResponse(text, calls);
+        return new LlmResponse(text, calls, readReasoning(message));
+    }
+
+    private static String readReasoning(JsonObject message) {
+        JsonElement reasoning = message.get("reasoning_content");
+        return reasoning == null || reasoning.isJsonNull() ? "" : reasoning.getAsString();
     }
 
     private static String readContent(JsonElement content) {
@@ -232,7 +278,7 @@ public final class LlmClient {
     // ------------------------------------------------------------------
 
     private static JsonObject buildAnthropicBody(AiConfig cfg, String systemPrompt, List<ChatMessage> history,
-                                                 List<ToolSpec> tools) {
+                                                 List<ToolSpec> tools, boolean think) {
         JsonArray messages = new JsonArray();
         for (ChatMessage message : history) {
             switch (message.role) {
@@ -298,6 +344,11 @@ public final class LlmClient {
         body.addProperty("temperature", clamp(cfg.temperature, 0.0, 1.0));
         if (systemPrompt != null && !systemPrompt.isBlank()) {
             body.addProperty("system", systemPrompt);
+        }
+        if (supportsThinking(cfg)) {
+            JsonObject reasoning = new JsonObject();
+            reasoning.addProperty("effort", think ? effort(cfg) : "none");
+            body.add("reasoning", reasoning);
         }
         body.add("messages", messages);
         if (!tools.isEmpty()) {
@@ -380,7 +431,18 @@ public final class LlmClient {
                 calls.add(new ToolCall(id, name, arguments));
             }
         }
-        return new LlmResponse(text.toString(), calls);
+        StringBuilder reasoning = new StringBuilder();
+        for (JsonElement element : content) {
+            if (!element.isJsonObject()) {
+                continue;
+            }
+            JsonObject block = element.getAsJsonObject();
+            String type = block.has("type") ? block.get("type").getAsString() : "";
+            if (("thinking".equals(type) || "reasoning".equals(type)) && block.has("thinking")) {
+                reasoning.append(block.get("thinking").getAsString());
+            }
+        }
+        return new LlmResponse(text.toString(), calls, reasoning.toString());
     }
 
     // ------------------------------------------------------------------

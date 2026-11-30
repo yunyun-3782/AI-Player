@@ -48,6 +48,7 @@ public final class AiAgent {
     private volatile boolean turnSentChat;
     private volatile int turnMaxRounds = 16;
     private volatile boolean turnYielding;
+    private volatile boolean turnQuick;
     private volatile boolean yieldRequested;
     private boolean busy;
 
@@ -120,6 +121,7 @@ public final class AiAgent {
             turnSentChat = false;
             turnMaxRounds = maxRounds;
             turnYielding = yielding;
+            turnQuick = !autoReply;
             yieldRequested = false;
             turnRepeats.clear();
         }
@@ -183,7 +185,7 @@ public final class AiAgent {
             snapshot = List.copyOf(history);
         }
 
-        llm.chat(prompt, snapshot, tools).whenComplete((response, error) -> {
+        llm.chat(prompt, snapshot, tools, thinkingFor(round)).whenComplete((response, error) -> {
             if (error != null) {
                 finish("模型请求失败：" + rootMessage(error), true);
                 return;
@@ -202,7 +204,7 @@ public final class AiAgent {
         if (calls.isEmpty()) {
             calls = parseToolMarkup(response.text());
         }
-        history.add(ChatMessage.assistant(text, calls));
+        history.add(ChatMessage.assistant(text, calls, response.reasoning()));
         if (calls.isEmpty()) {
             finish(text.isBlank() ? "（模型没说话）" : text, false);
             return;
@@ -388,6 +390,7 @@ public final class AiAgent {
                 turnSentChat = false;
                 turnMaxRounds = next.maxRounds;
                 turnYielding = next.yielding;
+                turnQuick = !next.autoReply;
                 turnRepeats.clear();
             }
         }
@@ -426,7 +429,7 @@ public final class AiAgent {
         }
         String prompt = systemPrompt(cfg) + "\n\n（工具调用已经到上限，不要再调用工具，"
                 + "用一两句话总结刚才做了什么、现在情况如何。）";
-        llm.chat(prompt, snapshot, List.of()).whenComplete((response, error) -> {
+        llm.chat(prompt, snapshot, List.of(), Boolean.FALSE).whenComplete((response, error) -> {
             String text = error != null || response == null ? "" : stripToolMarkup(response.text());
             if (text == null || text.isBlank()) {
                 text = "（这一轮做太久了，先停一下）";
@@ -442,6 +445,29 @@ public final class AiAgent {
         } catch (Throwable ignored) {
             // 服务器正在关，回复发不出去就算了
         }
+    }
+
+    /**
+     * 该不该开思考：auto 模式下第一轮（要规划）开，后面执行阶段不开（省时间），聊天也不开。
+     * thinking 配成 on/off 就一律照配置来。
+     */
+    private Boolean thinkingFor(int round) {
+        String mode;
+        try {
+            mode = config.get().thinking;
+        } catch (Throwable t) {
+            mode = "auto";
+        }
+        if ("on".equals(mode)) {
+            return Boolean.TRUE;
+        }
+        if ("off".equals(mode)) {
+            return Boolean.FALSE;
+        }
+        if (turnQuick) {
+            return Boolean.FALSE;
+        }
+        return round == 0;
     }
 
     private String systemPrompt(AiConfig cfg) {
@@ -469,14 +495,16 @@ public final class AiAgent {
                 3. 当前状态里的时间、坐标、朝向、生命、护甲、附近活物每一步都会自动刷新；需要更细的信息用 get_status 或 scan_entities。
                 4. 只动玩家明确要求的东西，不要主动伤害玩家或破坏建筑。
                 5. 砍树、挖矿脉这种「同一种方块连着挖」用 collect_block，一次说清要几个；不要一格一格调 mine_block。
-                6. 挖掘速度取决于主手工具，空手挖石头不掉东西；要石头先弄把镐。
-                7. 可以一次调用多个互不依赖的工具；有先后依赖时立刻按顺序继续，不要每步都停下来等人说话。
-                8. 想做长一点的事就连续调用工具，直到完成或失败；不要反复查同一个状态，不要只转头看。需要等方块/怪物变化时才用 wait，不要用 wait 拖时间。
-                9. 「附近」里标了「正打你」的敌对生物要先处理：血量低于一半或打不过就先跑开，吃饱了再回来。
-                10. 想休息时调用 idle（休眠）；玩家再找你说话会自动唤醒。
-                11. 截图很贵：只有确实需要看画面时才调用 capture_screenshot，30 秒内不要重复截；看不到图就根据工具文字判断。
-                12. 自主行动时先定一个具体小目标，连续做完再停，不要刷屏。
-                13. 玩家聊天监听时想主动说话可以用 send_chat，直接给最终回复也会发出去；不想回就只输出 [不回复]。
+                6. 多步任务（砍木头→走回来→放好、挖下去→铺地板）写成 run_plan 脚本一次交出去，本地会按顺序跑完；
+                   别一步一个工具地等，那样每个动作之间都要卡好几秒。
+                7. 挖掘速度取决于主手工具，空手挖石头不掉东西；要石头先弄把镐。
+                8. 可以一次调用多个互不依赖的工具；有先后依赖时立刻按顺序继续，不要每步都停下来等人说话。
+                9. 想做长一点的事就连续调用工具，直到完成或失败；不要反复查同一个状态，不要只转头看。需要等方块/怪物变化时才用 wait，不要用 wait 拖时间。
+                10. 「附近」里标了「正打你」的敌对生物要先处理：血量低于一半或打不过就先跑开，吃饱了再回来。
+                11. 想休息时调用 idle（休眠）；玩家再找你说话会自动唤醒。
+                12. 截图很贵：只有确实需要看画面时才调用 capture_screenshot，30 秒内不要重复截；看不到图就根据工具文字判断。
+                13. 自主行动时先定一个具体小目标，连续做完再停，不要刷屏。
+                14. 玩家聊天监听时想主动说话可以用 send_chat，直接给最终回复也会发出去；不想回就只输出 [不回复]。
 
                 当前状态：
                 %s
@@ -507,7 +535,7 @@ public final class AiAgent {
     }
 
     private static int weight(ChatMessage message) {
-        int size = message.text.length() + 8;
+        int size = message.text.length() + message.reasoning.length() + 8;
         for (ToolCall call : message.toolCalls) {
             size += call.name().length() + (call.arguments() == null ? 0 : call.arguments().length());
         }

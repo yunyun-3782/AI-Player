@@ -408,12 +408,12 @@ public final class AiPlayerMod implements ModInitializer {
         if (BOT != null) sb.append("）");
         sb.append("\n自主行动：").append(config.autonomy
                         ? "开（每 " + config.autonomyIntervalSeconds + " 秒）" : "关")
-                .append("，无敌：").append(config.invulnerable ? "开" : "关")
-                .append("，反射：").append(config.reflexes ? "开" : "关");
+                .append("，无敌：").append(config.invulnerable ? "开" : "关");
         if (BOT != null) {
             sb.append("（当前实体：").append(BOT.isInvulnerable() ? "无敌" : "会受伤").append("）");
         }
-        sb.append("，图片输入：").append(config.vision ? "开" : "关");
+        sb.append("，图片输入：").append(config.vision ? "开" : "关")
+                .append("，思考：").append(config.thinking).append("（").append(config.reasoningEffort).append("）");
         sb.append("\n提示词：").append(config.systemPrompt == null || config.systemPrompt.isBlank()
                 ? "内置默认" : "自定义（" + config.systemPrompt.length() + " 字）");
         if (isResting()) {
