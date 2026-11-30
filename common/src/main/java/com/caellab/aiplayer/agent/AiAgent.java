@@ -18,6 +18,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 内置 AI 的循环：用户说话 → 模型 → 工具 → 模型 …… → 最终回一句到聊天栏。
@@ -32,6 +34,8 @@ public final class AiAgent {
     private static final int TOOL_RESULT_LIMIT = 1200;
     /** 历史总字数预算，超了就从最老的整段对话开始丢。 */
     private static final int HISTORY_CHAR_BUDGET = 20000;
+    /** 模型漏在正文里的 <||DSML||>parameter 标记。 */
+    private static final Pattern PARAM_PATTERN = Pattern.compile("parameter\\s+name=\"([^\"]+)\"[^>]*>([^<]*)");
 
     private final LlmClient llm;
     private final AgentHost host;
@@ -191,13 +195,77 @@ public final class AiAgent {
     private void handleResponse(LlmResponse response, int round) {
         // 图片只喂给紧接截图的那一次请求，之后从历史里去掉，避免每步都重复计费
         dropImages();
-        history.add(ChatMessage.assistant(response.text(), response.toolCalls()));
-        if (response.toolCalls().isEmpty()) {
-            String text = response.text().isBlank() ? "（模型没说话）" : response.text();
-            finish(text, false);
+        // 有些供应商会把工具调用混进正文（DeepSeek 的 <||DSML||> 标记），
+        // 这里能捞回来就当成真的工具调用执行，捞不回来就丢掉，绝不当聊天发出去
+        String text = stripToolMarkup(response.text());
+        List<ToolCall> calls = response.toolCalls();
+        if (calls.isEmpty()) {
+            calls = parseToolMarkup(response.text());
+        }
+        history.add(ChatMessage.assistant(text, calls));
+        if (calls.isEmpty()) {
+            finish(text.isBlank() ? "（模型没说话）" : text, false);
             return;
         }
-        runTools(response.toolCalls(), 0, round, new ArrayList<>());
+        runTools(calls, 0, round, new ArrayList<>());
+    }
+
+    /** 模型把工具调用写进正文时的特征。 */
+    private static boolean looksLikeToolMarkup(String text) {
+        return text != null && (text.contains("DSML") || text.contains("invoke name=\""));
+    }
+
+    /** 去掉正文里的工具调用标记，只留下模型真说的话。 */
+    private static String stripToolMarkup(String text) {
+        if (text == null) {
+            return "";
+        }
+        if (!looksLikeToolMarkup(text)) {
+            return text;
+        }
+        int cut = text.indexOf("DSML");
+        if (cut >= 0) {
+            int start = text.lastIndexOf('<', cut);
+            return text.substring(0, start < 0 ? cut : start).trim();
+        }
+        int start = text.indexOf("invoke name=\"");
+        int lineStart = text.lastIndexOf('\n', start);
+        return text.substring(0, lineStart < 0 ? start : lineStart).trim();
+    }
+
+    /** 把漏在正文里的工具调用捞出来，转成正常的 tool_calls。 */
+    private static List<ToolCall> parseToolMarkup(String text) {
+        if (!looksLikeToolMarkup(text)) {
+            return List.of();
+        }
+        List<ToolCall> calls = new ArrayList<>();
+        String[] chunks = text.split("invoke\\s+name=\"");
+        for (int i = 1; i < chunks.length; i++) {
+            String chunk = chunks[i];
+            int quote = chunk.indexOf('"');
+            if (quote <= 0) {
+                continue;
+            }
+            String name = chunk.substring(0, quote).trim();
+            if (name.isEmpty()) {
+                continue;
+            }
+            JsonObject args = new JsonObject();
+            Matcher matcher = PARAM_PATTERN.matcher(chunk);
+            while (matcher.find()) {
+                String key = matcher.group(1);
+                String value = matcher.group(2).trim();
+                if (value.matches("-?\\d+")) {
+                    args.addProperty(key, Long.parseLong(value));
+                } else if (value.matches("-?\\d*\\.\\d+")) {
+                    args.addProperty(key, Double.parseDouble(value));
+                } else {
+                    args.addProperty(key, value);
+                }
+            }
+            calls.add(new ToolCall("markup_" + i, name, args.toString()));
+        }
+        return calls;
     }
 
     private void dropImages() {
@@ -297,6 +365,11 @@ public final class AiAgent {
     }
 
     private void finish(String text, boolean error) {
+        // 兜底：任何走到聊天栏的文本都先摘掉工具调用标记，太长也不往聊天栏灌
+        text = stripToolMarkup(text);
+        if (text.length() > 400) {
+            text = text.substring(0, 400) + "…";
+        }
         boolean autoReply;
         boolean sentChat;
         CompletableFuture<String> reply;
@@ -354,7 +427,7 @@ public final class AiAgent {
         String prompt = systemPrompt(cfg) + "\n\n（工具调用已经到上限，不要再调用工具，"
                 + "用一两句话总结刚才做了什么、现在情况如何。）";
         llm.chat(prompt, snapshot, List.of()).whenComplete((response, error) -> {
-            String text = error != null || response == null ? "" : response.text();
+            String text = error != null || response == null ? "" : stripToolMarkup(response.text());
             if (text == null || text.isBlank()) {
                 text = "（这一轮做太久了，先停一下）";
             }
