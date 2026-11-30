@@ -76,6 +76,8 @@ public final class AiAgent {
     private volatile boolean pendingMemoryDigest;
     /** 死亡/重生/上线这种系统事件先攒着，等当前工具链跑完再插进对话，别打断 tool_call 配对。 */
     private final List<String> pendingEvents = new ArrayList<>();
+    /** 刚截的图：只作为下一次请求的尾部临时消息附上，永不写进历史（否则每步重发，贵且破坏缓存）。 */
+    private final List<String> pendingImages = new ArrayList<>();
 
     public AiAgent(LlmClient llm, AgentHost host, Supplier<AiConfig> config) {
         this.llm = llm;
@@ -212,6 +214,9 @@ public final class AiAgent {
         synchronized (pendingEvents) {
             pendingEvents.clear();
         }
+        synchronized (pendingImages) {
+            pendingImages.clear();
+        }
         pendingMemoryDigest = false;
         task = null;
         taskContinues = 0;
@@ -310,6 +315,7 @@ public final class AiAgent {
 
         List<ToolSpec> tools = host.toolSpecs();
         String prompt = systemPrompt(cfg);
+        List<ChatMessage> tail = tailMessages();
         // 传副本：请求在别的线程读，防止同一条历史被下一轮修改
         List<ChatMessage> snapshot;
         synchronized (history) {
@@ -317,7 +323,7 @@ public final class AiAgent {
         }
 
         long startedAt = System.currentTimeMillis();
-        llm.chat(prompt, snapshot, tools, thinkingFor(round)).whenComplete((response, error) -> {
+        llm.chat(prompt, snapshot, tools, thinkingFor(round), tail).whenComplete((response, error) -> {
             long elapsed = System.currentTimeMillis() - startedAt;
             if (elapsed > 8000) {
                 LOGGER.warn("模型响应慢：{} ms（第 {} 轮，{} 个工具，{} 字上下文）",
@@ -332,8 +338,6 @@ public final class AiAgent {
     }
 
     private void handleResponse(LlmResponse response, int round) {
-        // 图片只喂给紧接截图的那一次请求，之后从历史里去掉，避免每步都重复计费
-        dropImages();
         // 有些供应商会把工具调用混进正文（DeepSeek 的 <||DSML||> 标记），
         // 这里能捞回来就当成真的工具调用执行，捞不回来就丢掉，绝不当聊天发出去
         String text = stripToolMarkup(response.text());
@@ -410,21 +414,13 @@ public final class AiAgent {
         return calls;
     }
 
-    private void dropImages() {
-        synchronized (history) {
-            for (int i = 0; i < history.size(); i++) {
-                ChatMessage message = history.get(i);
-                if (message.role == ChatMessage.Role.USER && !message.images.isEmpty()) {
-                    history.set(i, ChatMessage.user(message.text));
-                }
-            }
-        }
-    }
-
     private void runTools(List<ToolCall> calls, int index, int round, List<String> images) {
         if (index >= calls.size()) {
             if (!images.isEmpty()) {
-                history.add(ChatMessage.userWithImages("这是刚才 capture_screenshot 截到的游戏画面。", images));
+                synchronized (pendingImages) {
+                    pendingImages.clear();
+                    pendingImages.addAll(images);
+                }
             }
             step(round + 1);
             return;
@@ -669,9 +665,10 @@ public final class AiAgent {
         synchronized (history) {
             snapshot = List.copyOf(history);
         }
-        String prompt = systemPrompt(cfg) + "\n\n（工具调用已经到上限，不要再调用工具，"
-                + "用一两句话总结刚才做了什么、现在情况如何、有没有要记进长期记忆的事。）";
-        llm.chat(prompt, snapshot, List.of(), Boolean.FALSE).whenComplete((response, error) -> {
+        List<ChatMessage> tail = tailMessages();
+        tail.add(ChatMessage.user("（工具调用已经到上限，不要再调用工具，"
+                + "用一两句话总结刚才做了什么、现在情况如何、有没有要记进长期记忆的事。）"));
+        llm.chat(systemPrompt(cfg), snapshot, List.of(), Boolean.FALSE, tail).whenComplete((response, error) -> {
             String text = error != null || response == null ? "" : stripToolMarkup(response.text());
             if (text == null || text.isBlank()) {
                 text = "（先停一下；要继续就说一声）";
@@ -713,40 +710,16 @@ public final class AiAgent {
         return round == 0;
     }
 
+    /**
+     * 系统提示词必须是静态的（只随配置变）：时间、坐标、生命这些每步都在变的东西塞进来，
+     * 供应商的前缀缓存从第一个变化的 token 起全部失效，命中率会被拖到 50% 以下。
+     */
     private String systemPrompt(AiConfig cfg) {
-        String state;
-        try {
-            state = host.worldState();
-        } catch (Throwable t) {
-            state = "（读不到世界状态：" + rootMessage(t) + "）";
-        }
-        String goal = taskLine();
-        String clock;
-        try {
-            clock = host.clockTag();
-        } catch (Throwable t) {
-            clock = Timeline.clock(System.currentTimeMillis());
-        }
-        String memory = "";
-        try {
-            if (MemoryStore.ready()) {
-                memory = MemoryStore.get().briefing();
-            }
-        } catch (Throwable ignored) {
-        }
-        String events = Timeline.get().brief(8);
-        boolean digest = pendingMemoryDigest;
-        pendingMemoryDigest = false;
         String custom = cfg.systemPrompt == null ? "" : cfg.systemPrompt.trim();
         if (!custom.isEmpty()) {
-            String text = custom.replace("{bot}", cfg.botName).replace("{state}", state);
-            if (!custom.contains("{state}")) {
-                text = text + "\n\n当前状态：\n" + state;
-            }
-            return text + "\n\n当前时间：" + clock + memory
-                    + (events.isEmpty() ? "" : "\n【最近事件】\n" + events)
-                    + (digest ? "\n（提醒：有一段旧对话被归档进 journal，重要内容请用 memory_write 整理。）" : "")
-                    + (goal.isEmpty() ? "" : "\n\n" + goal);
+            return custom.replace("{bot}", cfg.botName)
+                    .replace("{state}", "（见对话末尾「系统刷新」）")
+                    + "\n\n（实时状态、时间、任务和最近事件由系统自动附在对话末尾的「系统刷新」消息里，不需要问玩家要。）";
         }
         return """
                 你是 Minecraft 服务器里的 AI 玩家「%s」，和玩家一起玩。
@@ -789,24 +762,79 @@ public final class AiAgent {
                 24. 档案：profile.md 是你对自己的认识（性格、说话方式、喜欢/讨厌、和玩家的关系、长期目标）。
                    有真实变化再用 profile_write 更新，不要每次聊天都重写。
 
-                当前时间：%s
-                %s%s%s%s当前状态：
-                %s
-                """.formatted(cfg.botName, clock, memory,
-                events.isEmpty() ? "" : "\n【最近事件（真实时间线）】\n" + events + "\n",
-                digest ? "\n（提醒：有一段旧对话被归档进 journal，重要内容请用 memory_write 整理。）\n" : "",
-                goal.isEmpty() ? "" : goal + "\n", state);
+                实时信息（真实时间、当前任务、最近事件、坐标、生命、饱食度、背包和周围情况）由系统以「（系统刷新）」开头的
+                消息附在对话末尾，每一步都会更新；这些是事实，不需要问玩家要。
+                """.formatted(cfg.botName);
+    }
+
+    /** 本次请求尾部临时附加的实时信息 + 截图，不写进历史，历史前缀才能一直命中缓存。 */
+    private List<ChatMessage> tailMessages() {
+        List<ChatMessage> tail = new ArrayList<>(2);
+        tail.add(ChatMessage.user(dynamicContext()));
+        List<String> images;
+        synchronized (pendingImages) {
+            images = new ArrayList<>(pendingImages);
+            pendingImages.clear();
+        }
+        if (!images.isEmpty()) {
+            tail.add(ChatMessage.userWithImages("这是刚才 capture_screenshot 截到的游戏画面。", images));
+        }
+        return tail;
+    }
+
+    private String dynamicContext() {
+        String state;
+        try {
+            state = host.worldState();
+        } catch (Throwable t) {
+            state = "（读不到世界状态：" + rootMessage(t) + "）";
+        }
+        String clock;
+        try {
+            clock = host.clockTag();
+        } catch (Throwable t) {
+            clock = Timeline.clock(System.currentTimeMillis());
+        }
+        String memory = "";
+        try {
+            if (MemoryStore.ready()) {
+                memory = MemoryStore.get().briefing();
+            }
+        } catch (Throwable ignored) {
+        }
+        String events = Timeline.get().brief(8);
+        boolean digest = pendingMemoryDigest;
+        pendingMemoryDigest = false;
+        StringBuilder sb = new StringBuilder("（系统刷新，不是玩家发言）当前时间：").append(clock);
+        if (!memory.isEmpty()) {
+            sb.append(memory);
+        }
+        if (!events.isEmpty()) {
+            sb.append("\n【最近事件（真实时间线）】\n").append(events);
+        }
+        if (digest) {
+            sb.append("\n（提醒：有一段旧对话被归档进 journal，重要内容请用 memory_write 整理。）");
+        }
+        sb.append("\n\n当前状态：\n").append(state);
+        return sb.toString();
     }
 
     private record Turn(String text, CompletableFuture<String> reply, boolean autoReply, int maxRounds,
                         boolean yielding, boolean silent) {
     }
 
+    /**
+     * 裁剪要「攒够了一次多裁点」：正好贴着预算每轮丢一条，等于每轮都换一个前缀，
+     * 缓存永远命中不了；一次裁到低水位，之后很多轮历史头部都纹丝不动。
+     */
     private void trimHistory() {
         List<ChatMessage> dropped = new ArrayList<>();
         synchronized (history) {
-            while (history.size() > 80) {
-                dropped.add(history.remove(0));
+            int maxMessages = 80;
+            if (history.size() > maxMessages) {
+                while (history.size() > maxMessages * 3 / 4) {
+                    dropped.add(history.remove(0));
+                }
             }
             while (!history.isEmpty() && history.get(0).role != ChatMessage.Role.USER) {
                 dropped.add(history.remove(0));
@@ -820,6 +848,7 @@ public final class AiAgent {
                 limit = Math.max(4000, AiConfig.get().historyCharBudget);
             } catch (Throwable ignored) {
             }
+            int lowWater = Math.max(2000, limit * 3 / 4);
             while (budget > limit && history.size() > 2) {
                 ChatMessage removed = history.remove(0);
                 budget -= weight(removed);
@@ -828,6 +857,9 @@ public final class AiAgent {
                     ChatMessage extra = history.remove(0);
                     budget -= weight(extra);
                     dropped.add(extra);
+                }
+                if (budget <= lowWater) {
+                    break;
                 }
             }
         }

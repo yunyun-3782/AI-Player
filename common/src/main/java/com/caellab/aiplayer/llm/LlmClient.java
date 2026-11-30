@@ -7,6 +7,8 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -24,6 +26,7 @@ import java.util.function.Supplier;
  * 和 XCE 一样：供应商差异是数据，请求体用纯函数拼，流式工具参数不做（这里是一次性返回）。
  */
 public final class LlmClient {
+    private static final Logger LOGGER = LoggerFactory.getLogger("aiplayer");
     private static final HttpClient HTTP = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(20))
             .followRedirects(HttpClient.Redirect.NORMAL)
@@ -45,6 +48,15 @@ public final class LlmClient {
      */
     public CompletableFuture<LlmResponse> chat(String systemPrompt, List<ChatMessage> history, List<ToolSpec> tools,
                                                Boolean thinking) {
+        return chat(systemPrompt, history, tools, thinking, List.of());
+    }
+
+    /**
+     * tail 是只在这一次请求里追加的消息（实时状态、截图）：不写进历史，
+     * 历史前缀才能保持逐字节一致，供应商的前缀缓存才有机会命中。
+     */
+    public CompletableFuture<LlmResponse> chat(String systemPrompt, List<ChatMessage> history, List<ToolSpec> tools,
+                                               Boolean thinking, List<ChatMessage> tail) {
         AiConfig cfg;
         try {
             cfg = config.get();
@@ -58,9 +70,19 @@ public final class LlmClient {
 
         boolean anthropic = "anthropic".equalsIgnoreCase(cfg.wire);
         boolean think = resolveThinking(cfg, thinking);
+        List<ChatMessage> messages;
+        if (tail == null || tail.isEmpty()) {
+            messages = List.copyOf(history);
+        } else {
+            List<ChatMessage> merged = new ArrayList<>(history.size() + tail.size());
+            merged.addAll(history);
+            merged.addAll(tail);
+            messages = List.copyOf(merged);
+        }
+        int tailSize = tail == null ? 0 : tail.size();
         JsonObject body = anthropic
-                ? buildAnthropicBody(cfg, systemPrompt, List.copyOf(history), tools, think)
-                : buildOpenAiBody(cfg, systemPrompt, List.copyOf(history), tools, think);
+                ? buildAnthropicBody(cfg, systemPrompt, messages, tools, think, tailSize)
+                : buildOpenAiBody(cfg, systemPrompt, messages, tools, think);
 
         HttpRequest.Builder builder = HttpRequest.newBuilder()
                 .uri(URI.create(endpoint(cfg)))
@@ -225,6 +247,7 @@ public final class LlmClient {
     private static LlmResponse parseOpenAi(String body) {
         JsonObject root = JsonParser.parseString(body).getAsJsonObject();
         checkApiError(root);
+        logCacheUsage(root, false);
         JsonArray choices = root.getAsJsonArray("choices");
         if (choices == null || choices.isEmpty()) {
             throw new IllegalStateException("模型没有返回 choices：" + excerpt(body));
@@ -278,64 +301,16 @@ public final class LlmClient {
     // ------------------------------------------------------------------
 
     private static JsonObject buildAnthropicBody(AiConfig cfg, String systemPrompt, List<ChatMessage> history,
-                                                 List<ToolSpec> tools, boolean think) {
+                                                 List<ToolSpec> tools, boolean think, int tailSize) {
         JsonArray messages = new JsonArray();
-        for (ChatMessage message : history) {
-            switch (message.role) {
-                case USER -> {
-                    JsonObject json = new JsonObject();
-                    json.addProperty("role", "user");
-                    JsonArray content = new JsonArray();
-                    if (!message.text.isBlank()) {
-                        content.add(textBlock(message.text));
-                    }
-                    for (String image : message.images) {
-                        JsonObject source = new JsonObject();
-                        source.addProperty("type", "base64");
-                        source.addProperty("media_type", "image/png");
-                        source.addProperty("data", rawBase64(image));
-                        JsonObject block = new JsonObject();
-                        block.addProperty("type", "image");
-                        block.add("source", source);
-                        content.add(block);
-                    }
-                    if (content.isEmpty()) {
-                        content.add(textBlock(""));
-                    }
-                    json.add("content", content);
-                    appendMerged(messages, json);
-                }
-                case ASSISTANT -> {
-                    JsonObject json = new JsonObject();
-                    json.addProperty("role", "assistant");
-                    JsonArray content = new JsonArray();
-                    if (!message.text.isBlank()) {
-                        content.add(textBlock(message.text));
-                    }
-                    for (ToolCall call : message.toolCalls) {
-                        JsonObject use = new JsonObject();
-                        use.addProperty("type", "tool_use");
-                        use.addProperty("id", call.id());
-                        use.addProperty("name", call.name());
-                        use.add("input", parseInput(call.arguments()));
-                        content.add(use);
-                    }
-                    json.add("content", content);
-                    appendMerged(messages, json);
-                }
-                case TOOL -> {
-                    JsonObject result = new JsonObject();
-                    result.addProperty("type", "tool_result");
-                    result.addProperty("tool_use_id", message.toolCallId);
-                    result.addProperty("content", message.text);
-                    JsonObject json = new JsonObject();
-                    json.addProperty("role", "user");
-                    JsonArray content = new JsonArray();
-                    content.add(result);
-                    json.add("content", content);
-                    appendMerged(messages, json);
-                }
-            }
+        // 历史部分先拼，末尾打一个缓存断点：下一轮请求能从这里接着命中
+        int cachedEnd = Math.max(0, history.size() - Math.max(0, tailSize));
+        for (int i = 0; i < cachedEnd; i++) {
+            appendAnthropicMessage(messages, history.get(i));
+        }
+        markCacheable(messages);
+        for (int i = cachedEnd; i < history.size(); i++) {
+            appendAnthropicMessage(messages, history.get(i));
         }
 
         JsonObject body = new JsonObject();
@@ -343,7 +318,11 @@ public final class LlmClient {
         body.addProperty("max_tokens", cfg.maxTokens);
         body.addProperty("temperature", clamp(cfg.temperature, 0.0, 1.0));
         if (systemPrompt != null && !systemPrompt.isBlank()) {
-            body.addProperty("system", systemPrompt);
+            JsonObject block = textBlock(systemPrompt);
+            block.add("cache_control", ephemeralCache());
+            JsonArray system = new JsonArray();
+            system.add(block);
+            body.add("system", system);
         }
         if (supportsThinking(cfg)) {
             JsonObject reasoning = new JsonObject();
@@ -353,12 +332,95 @@ public final class LlmClient {
         body.add("messages", messages);
         if (!tools.isEmpty()) {
             JsonArray toolArray = new JsonArray();
-            for (ToolSpec tool : tools) {
-                toolArray.add(tool.toAnthropicTool());
+            for (int i = 0; i < tools.size(); i++) {
+                JsonObject tool = tools.get(i).toAnthropicTool();
+                // 断点打在最后一个工具上，整个工具块一起进缓存
+                if (i == tools.size() - 1) {
+                    tool.add("cache_control", ephemeralCache());
+                }
+                toolArray.add(tool);
             }
             body.add("tools", toolArray);
         }
         return body;
+    }
+
+    private static JsonObject ephemeralCache() {
+        JsonObject cache = new JsonObject();
+        cache.addProperty("type", "ephemeral");
+        return cache;
+    }
+
+    private static void markCacheable(JsonArray messages) {
+        if (messages.isEmpty()) {
+            return;
+        }
+        JsonArray content = messages.get(messages.size() - 1).getAsJsonObject().getAsJsonArray("content");
+        if (content == null || content.isEmpty()) {
+            return;
+        }
+        JsonElement last = content.get(content.size() - 1);
+        if (last.isJsonObject()) {
+            last.getAsJsonObject().add("cache_control", ephemeralCache());
+        }
+    }
+
+    private static void appendAnthropicMessage(JsonArray messages, ChatMessage message) {
+        switch (message.role) {
+            case USER -> {
+                JsonObject json = new JsonObject();
+                json.addProperty("role", "user");
+                JsonArray content = new JsonArray();
+                if (!message.text.isBlank()) {
+                    content.add(textBlock(message.text));
+                }
+                for (String image : message.images) {
+                    JsonObject source = new JsonObject();
+                    source.addProperty("type", "base64");
+                    source.addProperty("media_type", "image/png");
+                    source.addProperty("data", rawBase64(image));
+                    JsonObject block = new JsonObject();
+                    block.addProperty("type", "image");
+                    block.add("source", source);
+                    content.add(block);
+                }
+                if (content.isEmpty()) {
+                    content.add(textBlock(""));
+                }
+                json.add("content", content);
+                appendMerged(messages, json);
+            }
+            case ASSISTANT -> {
+                JsonObject json = new JsonObject();
+                json.addProperty("role", "assistant");
+                JsonArray content = new JsonArray();
+                if (!message.text.isBlank()) {
+                    content.add(textBlock(message.text));
+                }
+                for (ToolCall call : message.toolCalls) {
+                    JsonObject use = new JsonObject();
+                    use.addProperty("type", "tool_use");
+                    use.addProperty("id", call.id());
+                    use.addProperty("name", call.name());
+                    use.add("input", parseInput(call.arguments()));
+                    content.add(use);
+                }
+                json.add("content", content);
+                appendMerged(messages, json);
+            }
+            case TOOL -> {
+                JsonObject result = new JsonObject();
+                result.addProperty("type", "tool_result");
+                result.addProperty("tool_use_id", message.toolCallId);
+                result.addProperty("content", message.text);
+                JsonObject json = new JsonObject();
+                json.addProperty("role", "user");
+                JsonArray content = new JsonArray();
+                content.add(result);
+                json.add("content", content);
+                appendMerged(messages, json);
+            }
+        }
     }
 
     private static void appendMerged(JsonArray messages, JsonObject message) {
@@ -411,6 +473,7 @@ public final class LlmClient {
     private static LlmResponse parseAnthropic(String body) {
         JsonObject root = JsonParser.parseString(body).getAsJsonObject();
         checkApiError(root);
+        logCacheUsage(root, true);
         JsonArray content = root.getAsJsonArray("content");
         if (content == null) {
             throw new IllegalStateException("模型返回里没有 content：" + excerpt(body));
@@ -446,6 +509,49 @@ public final class LlmClient {
     }
 
     // ------------------------------------------------------------------
+
+    /** 把这次的缓存命中情况打进日志，方便直接看命中率是不是正常（理想 >95%）。 */
+    private static void logCacheUsage(JsonObject root, boolean anthropic) {
+        try {
+            JsonObject usage = root.getAsJsonObject("usage");
+            if (usage == null) {
+                return;
+            }
+            long hit = -1;
+            long miss = -1;
+            if (anthropic) {
+                hit = longValue(usage, "cache_read_input_tokens");
+                miss = longValue(usage, "cache_creation_input_tokens");
+            } else {
+                hit = longValue(usage, "prompt_cache_hit_tokens");
+                JsonObject details = usage.getAsJsonObject("prompt_tokens_details");
+                if (hit < 0 && details != null) {
+                    hit = longValue(details, "cached_tokens");
+                }
+                long total = longValue(usage, "prompt_tokens");
+                if (hit >= 0 && total > hit) {
+                    miss = total - hit;
+                }
+                if (miss < 0) {
+                    miss = longValue(usage, "prompt_cache_miss_tokens");
+                }
+            }
+            if (hit < 0 && miss < 0) {
+                return;
+            }
+            long cached = Math.max(0, hit);
+            long sum = cached + Math.max(0, miss);
+            String rate = sum > 0 ? String.format(java.util.Locale.ROOT, "%.1f%%", cached * 100.0 / sum) : "-";
+            LOGGER.info("上下文缓存：命中 {} / {} tokens（{}）", cached, sum, rate);
+        } catch (Throwable ignored) {
+            // usage 字段各家不一样，读不出来就算了
+        }
+    }
+
+    private static long longValue(JsonObject json, String key) {
+        JsonElement element = json.get(key);
+        return element == null || element.isJsonNull() ? -1 : element.getAsLong();
+    }
 
     private static void checkApiError(JsonObject root) {
         if (root.has("error")) {
