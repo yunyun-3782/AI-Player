@@ -43,8 +43,8 @@ public final class AiConfig {
     public boolean autoRespond = true;
     /** 开服就自动生成一个 AI 玩家。 */
     public boolean autoSpawn = true;
-    /** 假玩家默认无敌，避免挂机时被怪打死；想正常生存可以关掉。 */
-    public boolean invulnerable = true;
+    /** 假玩家是否无敌。默认关：能被打死、会掉血、摔落也有伤害，才像一起玩的人。 */
+    public boolean invulnerable = false;
     /** 自主行动：没人说话时也自己看看世界、做点安全的小事。 */
     public boolean autonomy = true;
     public int autonomyIntervalSeconds = 20;

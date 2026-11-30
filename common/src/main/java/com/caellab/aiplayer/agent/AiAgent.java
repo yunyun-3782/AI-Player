@@ -26,6 +26,12 @@ import java.util.function.Supplier;
 public final class AiAgent {
     /** 工具结果里带这张图时，Agent 会把 base64 抽出来作为单独的图片消息附给模型。 */
     public static final String IMAGE_MARKER = "@@IMAGE@@";
+    /** 同一批工具之间至少隔这么多 tick，不然一堆动作会挤在同一个游戏 tick 里跑完。 */
+    private static final int ACTION_GAP_TICKS = 3;
+    /** 单条工具结果最多留这么多字，scan/find 那种长输出没必要每轮都重发。 */
+    private static final int TOOL_RESULT_LIMIT = 1200;
+    /** 历史总字数预算，超了就从最老的整段对话开始丢。 */
+    private static final int HISTORY_CHAR_BUDGET = 20000;
 
     private final LlmClient llm;
     private final AgentHost host;
@@ -37,6 +43,8 @@ public final class AiAgent {
     private volatile boolean turnAutoReply = true;
     private volatile boolean turnSentChat;
     private volatile int turnMaxRounds = 16;
+    private volatile boolean turnYielding;
+    private volatile boolean yieldRequested;
     private boolean busy;
 
     public AiAgent(LlmClient llm, AgentHost host, Supplier<AiConfig> config) {
@@ -49,7 +57,20 @@ public final class AiAgent {
         if (text == null || text.isBlank()) {
             return;
         }
-        enqueue(text, null, true, config.get().maxToolRounds);
+        enqueue(text, null, true, config.get().maxToolRounds, false);
+    }
+
+    /** 自主行动：玩家一说话就让它提前收尾，别占着位置让聊天等半天。 */
+    public void askAutonomy(String text, int maxRounds) {
+        if (text == null || text.isBlank()) {
+            return;
+        }
+        enqueue(text, null, true, Math.max(1, maxRounds), true);
+    }
+
+    /** 玩家在说话：当前的自主行动做完手上这一步就收尾。 */
+    public void requestYield() {
+        yieldRequested = true;
     }
 
     /**
@@ -60,7 +81,7 @@ public final class AiAgent {
         if (text == null || text.isBlank()) {
             return;
         }
-        enqueue(text, null, false, Math.min(4, Math.max(1, config.get().maxToolRounds)));
+        enqueue(text, null, false, Math.min(4, Math.max(1, config.get().maxToolRounds)), false);
     }
 
     /** 外部接口用：等这一轮说完，把回复文本返回。忙的时候直接拒绝，不排队。 */
@@ -74,15 +95,16 @@ public final class AiAgent {
             }
         }
         CompletableFuture<String> future = new CompletableFuture<>();
-        enqueue(text, future, true, config.get().maxToolRounds);
+        enqueue(text, future, true, config.get().maxToolRounds, false);
         return future;
     }
 
-    private void enqueue(String text, CompletableFuture<String> reply, boolean autoReply, int maxRounds) {
+    private void enqueue(String text, CompletableFuture<String> reply, boolean autoReply, int maxRounds,
+                         boolean yielding) {
         synchronized (this) {
             if (busy) {
                 if (queue.size() < 3) {
-                    queue.add(new Turn(text, reply, autoReply, maxRounds));
+                    queue.add(new Turn(text, reply, autoReply, maxRounds, yielding));
                 } else if (reply != null) {
                     reply.completeExceptionally(new IllegalStateException("排队太多了"));
                 }
@@ -93,6 +115,8 @@ public final class AiAgent {
             turnAutoReply = autoReply;
             turnSentChat = false;
             turnMaxRounds = maxRounds;
+            turnYielding = yielding;
+            yieldRequested = false;
             turnRepeats.clear();
         }
         startTurn(text);
@@ -106,6 +130,10 @@ public final class AiAgent {
             turnReply.completeExceptionally(new IllegalStateException("AI 已重置"));
             turnReply = null;
         }
+        // 不把 busy 放掉的话，机器人死了重生之后 AI 会一直卡在“忙”上
+        busy = false;
+        turnYielding = false;
+        yieldRequested = false;
     }
 
     public synchronized boolean isBusy() {
@@ -119,6 +147,14 @@ public final class AiAgent {
     }
 
     private void step(int round) {
+        // 玩家在说话：手上的动作做完就收尾，把位置让给聊天
+        if (yieldRequested) {
+            yieldRequested = false;
+            if (turnYielding) {
+                finish("", false);
+                return;
+            }
+        }
         AiConfig cfg;
         try {
             cfg = config.get();
@@ -219,9 +255,26 @@ public final class AiAgent {
                     ? "工具执行失败：" + rootMessage(error)
                     : (result == null ? "" : result);
             content = extractImages(content, images);
-            history.add(ChatMessage.tool(call.id(), call.name(), content));
-            runTools(calls, index + 1, round, images);
+            history.add(ChatMessage.tool(call.id(), call.name(), truncate(content)));
+            if (index + 1 >= calls.size()) {
+                runTools(calls, index + 1, round, images);
+                return;
+            }
+            // 同一批动作之间隔几个 tick，别让它们挤在同一帧里全部干完
+            host.delayTicks(ACTION_GAP_TICKS).whenComplete((ignored, delayError) ->
+                    runTools(calls, index + 1, round, images));
         });
+    }
+
+    /** 工具结果太长就截断，不然每轮重发整段历史会把请求拖到几十秒。 */
+    private static String truncate(String text) {
+        if (text == null) {
+            return "";
+        }
+        if (text.length() <= TOOL_RESULT_LIMIT) {
+            return text;
+        }
+        return text.substring(0, TOOL_RESULT_LIMIT) + "…（结果太长，已截断）";
     }
 
     /** 把工具结果里的 @@IMAGE@@base64 抽走，避免整段 base64 留在对话历史里。 */
@@ -261,6 +314,7 @@ public final class AiAgent {
                 turnAutoReply = next.autoReply;
                 turnSentChat = false;
                 turnMaxRounds = next.maxRounds;
+                turnYielding = next.yielding;
                 turnRepeats.clear();
             }
         }
@@ -353,7 +407,8 @@ public final class AiAgent {
                 """.formatted(cfg.botName, state);
     }
 
-    private record Turn(String text, CompletableFuture<String> reply, boolean autoReply, int maxRounds) {
+    private record Turn(String text, CompletableFuture<String> reply, boolean autoReply, int maxRounds,
+                        boolean yielding) {
     }
 
     private void trimHistory() {
@@ -363,6 +418,24 @@ public final class AiAgent {
         while (!history.isEmpty() && history.get(0).role != ChatMessage.Role.USER) {
             history.remove(0);
         }
+        int budget = 0;
+        for (ChatMessage message : history) {
+            budget += weight(message);
+        }
+        while (budget > HISTORY_CHAR_BUDGET && history.size() > 2) {
+            budget -= weight(history.remove(0));
+            while (!history.isEmpty() && history.get(0).role != ChatMessage.Role.USER) {
+                budget -= weight(history.remove(0));
+            }
+        }
+    }
+
+    private static int weight(ChatMessage message) {
+        int size = message.text.length() + 8;
+        for (ToolCall call : message.toolCalls) {
+            size += call.name().length() + (call.arguments() == null ? 0 : call.arguments().length());
+        }
+        return size;
     }
 
     private static JsonObject parseArgs(String arguments) {

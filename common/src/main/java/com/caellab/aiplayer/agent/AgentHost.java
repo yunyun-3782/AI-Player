@@ -27,4 +27,9 @@ public interface AgentHost {
     Executor gameExecutor();
 
     boolean isBusy();
+
+    /** 等若干个游戏 tick。用来给连续动作之间留间隔，默认不等待。 */
+    default CompletableFuture<Void> delayTicks(int ticks) {
+        return CompletableFuture.completedFuture(null);
+    }
 }

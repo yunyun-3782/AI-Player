@@ -45,7 +45,7 @@ public final class McTools {
                         prop("z", "整数，目标 z")), "x", "y", "z"),
                 args -> controller().moveTo(intArg(args, "x"), intArg(args, "y"), intArg(args, "z"))));
 
-        registry.register(tool("mine_block", "挖掉指定坐标的方块，需要离目标 6 格以内，会花一点时间。", false,
+        registry.register(tool("mine_block", "挖掉指定坐标的方块。够不着会自动走过去（4.5 格内且有视线才挖）；速度和掉落取决于主手工具，空手挖石头不掉东西。", false,
                 schema(props(
                         prop("x", "整数，方块 x"),
                         prop("y", "整数，方块 y"),
@@ -53,7 +53,7 @@ public final class McTools {
                 args -> controller().mine(new net.minecraft.core.BlockPos(
                         intArg(args, "x"), intArg(args, "y"), intArg(args, "z")))));
 
-        registry.register(tool("place_block", "在指定坐标放一个方块，默认用主手物品，也可以指定背包里的方块 item。", false,
+        registry.register(tool("place_block", "在指定坐标放一个方块，默认用主手物品，也可以指定背包里的方块 item。要贴着已有方块放，不能悬空。", false,
                 schema(props(
                         prop("x", "整数，目标 x"),
                         prop("y", "整数，目标 y"),
@@ -62,7 +62,7 @@ public final class McTools {
                 args -> done(controller().place(intArg(args, "x"), intArg(args, "y"), intArg(args, "z"),
                         strArg(args, "item", null)))));
 
-        registry.register(tool("attack_nearby", "攻击附近最近的活物，可以指定实体类型，例如 minecraft:cow。", false,
+        registry.register(tool("attack_nearby", "攻击附近最近的活物，可以指定实体类型，例如 minecraft:cow。每 0.6 秒只能打一下，太快会被拒绝。", false,
                 schema(props(
                         prop("type", "可选，实体 id，例如 minecraft:zombie"),
                         prop("radius", "整数，搜索半径，默认 4，最大 8"))),
@@ -90,8 +90,8 @@ public final class McTools {
                         prop("slot", "槽位：head / chest / legs / feet / offhand")), "slot"),
                 args -> done(controller().equip(strArg(args, "item", null), strArg(args, "slot", "")))));
 
-        registry.register(tool("eat", "自动从背包找食物吃掉，恢复饱食度。", false,
-                schema(new JsonObject()), args -> done(controller().eat())));
+        registry.register(tool("eat", "自动从背包找食物吃掉，恢复饱食度（要 1.6 秒吃完）。", false,
+                schema(new JsonObject()), args -> controller().eat()));
 
         registry.register(tool("use_item", "使用主手物品（弓、药水、桶、打火石等），走原版使用逻辑。", false,
                 schema(new JsonObject()), args -> done(controller().useItem())));

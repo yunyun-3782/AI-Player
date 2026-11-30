@@ -135,6 +135,8 @@ public final class AiPlayerMod implements ModInitializer {
             if (SERVER != null) {
                 chatFlushTick = SERVER.getTickCount() + CHAT_BATCH_TICKS;
             }
+            // 正在忙着自主行动的话，让它做完手上这一步就收尾，别让玩家干等
+            agent.requestYield();
             wake();
         });
     }
@@ -196,11 +198,11 @@ public final class AiPlayerMod implements ModInitializer {
             return;
         }
         nextAutonomyTick = now + 20L * Math.max(5, config.autonomyIntervalSeconds);
-        agent.ask("（自主行动）现在没有玩家指令。先看状态和周围环境，挑一个具体、能在几分钟内完成的小目标"
+        agent.askAutonomy("（自主行动）现在没有玩家指令。先看状态和周围环境，挑一个具体、能在几分钟内完成的小目标"
                 + "（例如砍几个木头、走到附近一个地方、找一种方块），然后连续调用工具直到完成。"
                 + "不要反复查看同一个状态，不要只转头看；一步做完就立刻做下一步。"
                 + "需要等方块或怪物变化时才用 wait，不要用 wait 拖时间。"
-                + "不要破坏玩家建筑，不要攻击玩家；完成后用一句话说结果，想休息就调用 idle。");
+                + "不要破坏玩家建筑，不要攻击玩家；完成后用一句话说结果，想休息就调用 idle。", 8);
     }
 
     /** 玩家聊天先攒 2 秒，连着发多条也一起看；由 AI 自己决定回不回、回几条。 */
@@ -486,6 +488,12 @@ public final class AiPlayerMod implements ModInitializer {
         @Override
         public boolean isBusy() {
             return AGENT != null && AGENT.isBusy();
+        }
+
+        @Override
+        public CompletableFuture<Void> delayTicks(int ticks) {
+            BotController controller = CONTROLLER;
+            return controller == null ? CompletableFuture.completedFuture(null) : controller.delay(ticks);
         }
     }
 }
