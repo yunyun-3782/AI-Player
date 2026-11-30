@@ -1,0 +1,158 @@
+package com.caellab.aiplayer.config;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonSyntaxException;
+
+import java.io.IOException;
+import java.io.Reader;
+import java.io.Writer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.SecureRandom;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/**
+ * 模组配置。明文 JSON 存在 config/aiplayer.json，API Key 只在玩家自己的机器上。
+ */
+public final class AiConfig {
+    private static final Gson GSON = new GsonBuilder()
+            .setPrettyPrinting()
+            .disableHtmlEscaping()
+            .create();
+
+    private static Path file;
+    private static AiConfig instance;
+
+    public String provider = "deepseek";
+    public String wire = "openai";
+    public String baseUrl = "https://api.deepseek.com";
+    public String model = "deepseek-chat";
+    /** 按供应商分别存 key，切换供应商不会把别家的 key 冲掉。 */
+    public Map<String, String> keys = new LinkedHashMap<>();
+    public double temperature = 0.7;
+    public int maxTokens = 4096;
+    public int maxToolRounds = 16;
+    public String botName = "AI";
+    /** 自定义系统提示词。空 = 用内置模板；支持 {bot} 和 {state} 占位符。 */
+    public String systemPrompt = "";
+    /** 当前模型是否支持图片输入。DeepSeek 文本模型请关掉，否则截图会报错。 */
+    public boolean vision = false;
+    public boolean autoRespond = true;
+    /** 开服就自动生成一个 AI 玩家。 */
+    public boolean autoSpawn = true;
+    /** 假玩家默认无敌，避免挂机时被怪打死；想正常生存可以关掉。 */
+    public boolean invulnerable = true;
+    /** 自主行动：没人说话时也自己看看世界、做点安全的小事。 */
+    public boolean autonomy = true;
+    public int autonomyIntervalSeconds = 20;
+    public Bridge bridge = new Bridge();
+
+    public static final class Bridge {
+        public boolean enabled = true;
+        public String host = "127.0.0.1";
+        public int port = 8765;
+        public String token = "";
+    }
+
+    public static synchronized void init(Path configDir) {
+        file = configDir.resolve("aiplayer.json");
+        instance = readOrCreate();
+    }
+
+    public static synchronized AiConfig get() {
+        if (instance == null) {
+            throw new IllegalStateException("AiConfig 尚未初始化");
+        }
+        return instance;
+    }
+
+    public static synchronized void reload() {
+        instance = readOrCreate();
+    }
+
+    private static AiConfig readOrCreate() {
+        try {
+            if (file != null && Files.isRegularFile(file)) {
+                try (Reader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+                    AiConfig loaded = GSON.fromJson(reader, AiConfig.class);
+                    if (loaded != null) {
+                        return loaded.sanitized();
+                    }
+                } catch (JsonSyntaxException e) {
+                    // 配置被改坏时不覆盖原文件，直接回退默认值，留给用户自己修
+                    return new AiConfig().sanitized();
+                }
+            }
+            AiConfig created = new AiConfig();
+            created.save();
+            return created;
+        } catch (IOException e) {
+            return new AiConfig();
+        }
+    }
+
+    private AiConfig sanitized() {
+        if (provider == null || provider.isBlank()) provider = "deepseek";
+        if (wire == null || wire.isBlank()) wire = "openai";
+        if (keys == null) keys = new LinkedHashMap<>();
+        if (bridge == null) bridge = new Bridge();
+        if (bridge.host == null || bridge.host.isBlank()) bridge.host = "127.0.0.1";
+        if (bridge.port < 1 || bridge.port > 65535) bridge.port = 8765;
+        if (botName == null || botName.isBlank()) botName = "AI";
+        if (botName.length() > 16) botName = botName.substring(0, 16);
+        if (systemPrompt == null) systemPrompt = "";
+        if (maxTokens < 256) maxTokens = 4096;
+        if (maxToolRounds < 1) maxToolRounds = 16;
+        if (autonomyIntervalSeconds < 5) autonomyIntervalSeconds = 5;
+        if (autonomyIntervalSeconds > 600) autonomyIntervalSeconds = 600;
+        return this;
+    }
+
+    public synchronized void save() {
+        if (file == null) {
+            return;
+        }
+        try {
+            Files.createDirectories(file.getParent());
+            try (Writer writer = Files.newBufferedWriter(file, StandardCharsets.UTF_8)) {
+                GSON.toJson(this, writer);
+            }
+        } catch (IOException ignored) {
+            // 只读目录之类的情况不该拖垮游戏
+        }
+    }
+
+    public String effectiveApiKey() {
+        String key = keys.get(provider);
+        return key == null ? "" : key.trim();
+    }
+
+    public void setApiKey(String value) {
+        keys.put(provider, value == null ? "" : value.trim());
+    }
+
+    /** 给聊天栏/日志看的脱敏 key。 */
+    public String maskedKey() {
+        String key = effectiveApiKey();
+        if (key.isEmpty()) return "未设置";
+        if (key.length() <= 10) return key.charAt(0) + "***";
+        return key.substring(0, 6) + "..." + key.substring(key.length() - 4);
+    }
+
+    public synchronized String ensureBridgeToken() {
+        if (bridge.token == null || bridge.token.isBlank()) {
+            byte[] bytes = new byte[8];
+            new SecureRandom().nextBytes(bytes);
+            StringBuilder sb = new StringBuilder();
+            for (byte b : bytes) {
+                sb.append(String.format("%02x", b));
+            }
+            bridge.token = sb.toString();
+            save();
+        }
+        return bridge.token;
+    }
+}

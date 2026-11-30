@@ -29,7 +29,8 @@ public final class AiAgent {
     private final AgentHost host;
     private final Supplier<AiConfig> config;
     private final List<ChatMessage> history = new ArrayList<>();
-    private final Deque<String> queue = new ArrayDeque<>();
+    private final Deque<Turn> queue = new ArrayDeque<>();
+    private CompletableFuture<String> turnReply;
     private boolean busy;
 
     public AiAgent(LlmClient llm, AgentHost host, Supplier<AiConfig> config) {
@@ -42,14 +43,36 @@ public final class AiAgent {
         if (text == null || text.isBlank()) {
             return;
         }
+        enqueue(text, null);
+    }
+
+    /** 外部接口用：等这一轮说完，把回复文本返回。忙的时候直接拒绝，不排队。 */
+    public CompletableFuture<String> askForReply(String text) {
+        if (text == null || text.isBlank()) {
+            return CompletableFuture.failedFuture(new IllegalArgumentException("消息是空的"));
+        }
+        synchronized (this) {
+            if (busy) {
+                return CompletableFuture.failedFuture(new IllegalStateException("AI 正在忙，等这一轮结束再问"));
+            }
+        }
+        CompletableFuture<String> future = new CompletableFuture<>();
+        enqueue(text, future);
+        return future;
+    }
+
+    private void enqueue(String text, CompletableFuture<String> reply) {
         synchronized (this) {
             if (busy) {
                 if (queue.size() < 3) {
-                    queue.add(text);
+                    queue.add(new Turn(text, reply));
+                } else if (reply != null) {
+                    reply.completeExceptionally(new IllegalStateException("排队太多了"));
                 }
                 return;
             }
             busy = true;
+            turnReply = reply;
         }
         startTurn(text);
     }
@@ -57,6 +80,10 @@ public final class AiAgent {
     public synchronized void reset() {
         history.clear();
         queue.clear();
+        if (turnReply != null) {
+            turnReply.completeExceptionally(new IllegalStateException("AI 已重置"));
+            turnReply = null;
+        }
     }
 
     public synchronized boolean isBusy() {
@@ -162,17 +189,24 @@ public final class AiAgent {
     }
 
     private void finish(String text, boolean error) {
-        replyOnGameThread(error ? text : text);
-        String next;
+        replyOnGameThread(text);
+        CompletableFuture<String> reply;
+        Turn next;
         synchronized (this) {
+            reply = turnReply;
+            turnReply = null;
             busy = false;
             next = queue.poll();
             if (next != null) {
                 busy = true;
+                turnReply = next.reply;
             }
         }
+        if (reply != null) {
+            reply.complete(text);
+        }
         if (next != null) {
-            startTurn(next);
+            startTurn(next.text);
         }
     }
 
@@ -191,6 +225,14 @@ public final class AiAgent {
         } catch (Throwable t) {
             state = "（读不到世界状态：" + rootMessage(t) + "）";
         }
+        String custom = cfg.systemPrompt == null ? "" : cfg.systemPrompt.trim();
+        if (!custom.isEmpty()) {
+            String text = custom.replace("{bot}", cfg.botName).replace("{state}", state);
+            if (!custom.contains("{state}")) {
+                text = text + "\n\n当前状态：\n" + state;
+            }
+            return text;
+        }
         return """
                 你是 Minecraft 服务器里的 AI 玩家「%s」，和玩家一起玩。
                 你能通过工具观察世界和执行动作，工具返回的内容是唯一可靠的事实来源。
@@ -201,12 +243,17 @@ public final class AiAgent {
                 3. 需要位置先看状态或找方块；不确定就再查一次，别猜坐标。
                 4. 只动玩家明确要求的东西，不要主动伤害玩家或破坏建筑。
                 5. 可以一次调用多个互不依赖的工具；有先后依赖时按顺序调用，每步用结果确认后再继续。
-                6. 想看画面时调用 capture_screenshot（需要真实玩家客户端在线，图片会作为下一条消息发给你）；看不到图就根据工具文字判断。
-                7. 自主行动时挑安全、有意义的小事做，最多几步就停下，不要刷屏。
+                6. 想做长一点的事就连续调用工具，直到这件小事完成或失败，不要做一步就停。
+                7. 想休息时调用 idle（休眠）；玩家再找你说话会自动唤醒。
+                8. 想看画面时调用 capture_screenshot（需要真实玩家客户端在线、config 里 vision=true）；看不到图就根据工具文字判断。
+                9. 自主行动时挑安全、有意义的小事做，做完就停，不要刷屏。
 
                 当前状态：
                 %s
                 """.formatted(cfg.botName, state);
+    }
+
+    private record Turn(String text, CompletableFuture<String> reply) {
     }
 
     private void trimHistory() {

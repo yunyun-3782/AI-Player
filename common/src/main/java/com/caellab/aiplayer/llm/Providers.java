@@ -11,8 +11,8 @@ public final class Providers {
             new Provider("deepseek", "DeepSeek", "openai", "https://api.deepseek.com",
                     "https://platform.deepseek.com/api_keys",
                     List.of(
-                            new Provider.ModelInfo("deepseek-flash", "DeepSeek-V4.1-Flash", "快，日常够用"),
-                            new Provider.ModelInfo("deepseek-v4-pro", "DeepSeek-V4-Pro", "更强")
+                            new Provider.ModelInfo("deepseek-chat", "DeepSeek Chat", "通用对话/工具调用"),
+                            new Provider.ModelInfo("deepseek-reasoner", "DeepSeek Reasoner", "推理更强，更慢")
                     )),
             new Provider("glm", "智谱 GLM", "openai", "https://open.bigmodel.cn/api/paas/v4",
                     "https://open.bigmodel.cn/usercenter/apikeys",

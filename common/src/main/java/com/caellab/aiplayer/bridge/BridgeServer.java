@@ -46,6 +46,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -62,6 +63,7 @@ public final class BridgeServer {
     private final Supplier<String> worldState;
     private final Executor gameExecutor;
     private final BooleanSupplier busy;
+    private final Function<String, CompletableFuture<String>> ask;
 
     private final Set<Channel> clients = ConcurrentHashMap.newKeySet();
     private EventLoopGroup boss;
@@ -70,12 +72,14 @@ public final class BridgeServer {
     private String token = "";
 
     public BridgeServer(Supplier<AiConfig> config, ToolRegistry tools, Supplier<String> worldState,
-                        Executor gameExecutor, BooleanSupplier busy) {
+                        Executor gameExecutor, BooleanSupplier busy,
+                        Function<String, CompletableFuture<String>> ask) {
         this.config = config;
         this.tools = tools;
         this.worldState = worldState;
         this.gameExecutor = gameExecutor;
         this.busy = busy;
+        this.ask = ask;
     }
 
     public synchronized void start() {
@@ -262,6 +266,7 @@ public final class BridgeServer {
             json.addProperty("websocket", "/ws");
             json.addProperty("tools", "/tools?token=...");
             json.addProperty("call", "POST /call {token,name,args}");
+            json.addProperty("ask", "POST /ask {token,text}");
             json.addProperty("mcp", "POST /mcp (JSON-RPC 2.0, Streamable HTTP)");
             respond(channel, HttpResponseStatus.OK, json);
             return;
@@ -302,6 +307,11 @@ public final class BridgeServer {
             return;
         }
 
+        if (HttpMethod.POST.equals(method) && "/ask".equals(path)) {
+            handleAsk(channel, request, query);
+            return;
+        }
+
         if (HttpMethod.POST.equals(method) && "/call".equals(path)) {
             JsonObject body;
             try {
@@ -328,6 +338,43 @@ public final class BridgeServer {
         }
 
         respond(channel, HttpResponseStatus.NOT_FOUND, error("没有这个接口"));
+    }
+
+    /** 让内置 AI 像玩家说话一样处理一句话，等它最终回复后返回。 */
+    private void handleAsk(Channel channel, FullHttpRequest request, QueryStringDecoder query) {
+        JsonObject body;
+        try {
+            JsonElement parsed = JsonParser.parseString(request.content().toString(CharsetUtil.UTF_8));
+            body = parsed.isJsonObject() ? parsed.getAsJsonObject() : null;
+        } catch (RuntimeException e) {
+            body = null;
+        }
+        if (body == null) {
+            respond(channel, HttpResponseStatus.BAD_REQUEST, error("请求体要是 JSON 对象"));
+            return;
+        }
+        String provided = body.has("token") ? body.get("token").getAsString() : queryToken(request, query);
+        if (!tokenMatches(provided)) {
+            respond(channel, HttpResponseStatus.UNAUTHORIZED, error("token 不对"));
+            return;
+        }
+        String text = body.has("text") ? body.get("text").getAsString() : "";
+        if (text.isBlank()) {
+            respond(channel, HttpResponseStatus.BAD_REQUEST, error("text 不能为空"));
+            return;
+        }
+        CompletableFuture<String> future;
+        try {
+            future = ask.apply(text);
+        } catch (Throwable t) {
+            future = CompletableFuture.failedFuture(t);
+        }
+        future.orTimeout(180, TimeUnit.SECONDS).whenComplete((reply, failure) -> {
+            JsonObject json = new JsonObject();
+            json.addProperty("reply", failure != null ? "AI 处理失败：" + rootMessage(failure) : reply);
+            json.addProperty("isError", failure != null);
+            respond(channel, HttpResponseStatus.OK, json);
+        });
     }
 
     // ------------------------------------------------------------------

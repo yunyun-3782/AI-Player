@@ -29,6 +29,6 @@ loom-cache/
 .fabric/
 
 # 运行时产生的本地配置（可能含 API Key）
-config/
+/config/
 aiplayer.json
 *.log

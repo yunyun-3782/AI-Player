@@ -16,6 +16,7 @@ public final class AiConfigScreen extends Screen {
     private final AiConfig config;
     private int providerIndex;
     private Button providerButton;
+    private EditBox nameField;
     private EditBox baseUrlField;
     private EditBox modelField;
     private EditBox keyField;
@@ -31,30 +32,35 @@ public final class AiConfigScreen extends Screen {
         providerIndex = Math.max(0, Providers.ALL.indexOf(Providers.find(config.provider)));
 
         providerButton = Button.builder(Component.literal(providerLabel()), button -> cycleProvider())
-                .bounds(cx - 150, 42, 300, 20)
+                .bounds(cx - 150, 36, 300, 20)
                 .build();
         this.addRenderableWidget(providerButton);
 
-        baseUrlField = new EditBox(this.font, cx - 150, 78, 300, 20, Component.literal("Base URL"));
+        nameField = new EditBox(this.font, cx - 150, 70, 300, 20, Component.literal("AI 名字"));
+        nameField.setMaxLength(16);
+        nameField.setValue(config.botName == null ? "" : config.botName);
+        this.addRenderableWidget(nameField);
+
+        baseUrlField = new EditBox(this.font, cx - 150, 104, 300, 20, Component.literal("Base URL"));
         baseUrlField.setMaxLength(300);
         baseUrlField.setValue(config.baseUrl == null ? "" : config.baseUrl);
         this.addRenderableWidget(baseUrlField);
 
-        modelField = new EditBox(this.font, cx - 150, 114, 300, 20, Component.literal("模型"));
+        modelField = new EditBox(this.font, cx - 150, 138, 300, 20, Component.literal("模型"));
         modelField.setMaxLength(200);
         modelField.setValue(config.model == null ? "" : config.model);
         this.addRenderableWidget(modelField);
 
-        keyField = new EditBox(this.font, cx - 150, 150, 300, 20, Component.literal("API Key"));
+        keyField = new EditBox(this.font, cx - 150, 172, 300, 20, Component.literal("API Key"));
         keyField.setMaxLength(500);
         keyField.setValue(config.effectiveApiKey());
         this.addRenderableWidget(keyField);
 
         this.addRenderableWidget(Button.builder(Component.literal("保存"), button -> save())
-                .bounds(cx - 150, 184, 145, 20)
+                .bounds(cx - 150, 198, 145, 20)
                 .build());
         this.addRenderableWidget(Button.builder(Component.literal("取消"), button -> this.onClose())
-                .bounds(cx + 5, 184, 145, 20)
+                .bounds(cx + 5, 198, 145, 20)
                 .build());
     }
 
@@ -79,6 +85,8 @@ public final class AiConfigScreen extends Screen {
     }
 
     private void save() {
+        String name = nameField.getValue().trim();
+        config.botName = name.isEmpty() ? "AI" : name;
         config.baseUrl = baseUrlField.getValue().trim();
         config.model = modelField.getValue().trim();
         config.setApiKey(keyField.getValue());
@@ -91,11 +99,11 @@ public final class AiConfigScreen extends Screen {
         this.renderBackground(graphics);
         int cx = this.width / 2;
         graphics.drawCenteredString(this.font, this.title, cx, 15, 0xFFFFFF);
-        graphics.drawString(this.font, "Base URL", cx - 150, 66, 0xA0A0A0, false);
-        graphics.drawString(this.font, "模型", cx - 150, 102, 0xA0A0A0, false);
-        graphics.drawString(this.font, "API Key", cx - 150, 138, 0xA0A0A0, false);
-        graphics.drawString(this.font, "Key 只保存在本机 config/aiplayer.json", cx - 150, 210, 0x808080, false);
-        graphics.drawString(this.font, "单机/局域网主机保存后立即生效；专用服务器请在后台用 /aiplayer key", cx - 150, 224, 0x808080, false);
+        graphics.drawString(this.font, "AI 名字", cx - 150, 58, 0xA0A0A0, false);
+        graphics.drawString(this.font, "Base URL", cx - 150, 92, 0xA0A0A0, false);
+        graphics.drawString(this.font, "模型", cx - 150, 126, 0xA0A0A0, false);
+        graphics.drawString(this.font, "API Key", cx - 150, 160, 0xA0A0A0, false);
+        graphics.drawString(this.font, "Key/名字只存本机；提示词和图片开关用 /aiplayer prompt|vision", cx - 150, 226, 0x808080, false);
         super.render(graphics, mouseX, mouseY, partialTick);
     }
 

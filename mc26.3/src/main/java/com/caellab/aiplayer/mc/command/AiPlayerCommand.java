@@ -43,9 +43,77 @@ public final class AiPlayerCommand {
                                                 fail(context.getSource(), "AI 玩家还没生成，先 /aiplayer spawn");
                                                 return 0;
                                             }
+                                            AiPlayerMod.wake();
                                             AiPlayerMod.ask(StringArgumentType.getString(context, "text"));
                                             return 1;
                                         })))
+                        .then(Commands.literal("name")
+                                .requires(AiPlayerCommand::isGameMaster)
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .executes(context -> {
+                                            String name = StringArgumentType.getString(context, "name").trim();
+                                            if (name.isEmpty() || name.length() > 16) {
+                                                fail(context.getSource(), "名字要 1~16 个字符");
+                                                return 0;
+                                            }
+                                            AiConfig config = AiConfig.get();
+                                            config.botName = name;
+                                            config.save();
+                                            say(context.getSource(), AiPlayerMod.renameBot(name));
+                                            return 1;
+                                        })))
+                        .then(Commands.literal("prompt")
+                                .requires(AiPlayerCommand::isGameMaster)
+                                .executes(context -> {
+                                    AiConfig config = AiConfig.get();
+                                    String custom = config.systemPrompt == null ? "" : config.systemPrompt.trim();
+                                    if (custom.isEmpty()) {
+                                        say(context.getSource(), "当前用内置提示词。用 /aiplayer prompt <文字> 自定义，"
+                                                + "支持 {bot} 和 {state} 占位符；/aiplayer prompt reset 恢复默认");
+                                    } else {
+                                        say(context.getSource(), "当前自定义提示词（" + custom.length() + " 字）："
+                                                + (custom.length() > 120 ? custom.substring(0, 120) + "…" : custom));
+                                    }
+                                    return 1;
+                                })
+                                .then(Commands.literal("reset").executes(context -> {
+                                    AiConfig config = AiConfig.get();
+                                    config.systemPrompt = "";
+                                    config.save();
+                                    say(context.getSource(), "已恢复内置提示词");
+                                    return 1;
+                                }))
+                                .then(Commands.argument("text", StringArgumentType.greedyString())
+                                        .executes(context -> {
+                                            AiConfig config = AiConfig.get();
+                                            config.systemPrompt = StringArgumentType.getString(context, "text").trim();
+                                            config.save();
+                                            say(context.getSource(), "自定义提示词已保存（" + config.systemPrompt.length()
+                                                    + " 字），下次说话生效");
+                                            return 1;
+                                        })))
+                        .then(Commands.literal("vision")
+                                .requires(AiPlayerCommand::isGameMaster)
+                                .executes(context -> {
+                                    AiConfig config = AiConfig.get();
+                                    say(context.getSource(), "图片输入：" + (config.vision ? "开" : "关")
+                                            + "。只有支持图片的模型才该打开（DeepSeek 文本模型保持关闭）");
+                                    return 1;
+                                })
+                                .then(Commands.literal("on").executes(context -> {
+                                    AiConfig config = AiConfig.get();
+                                    config.vision = true;
+                                    config.save();
+                                    say(context.getSource(), "图片输入已打开（截图工具可用，模型必须支持图片）");
+                                    return 1;
+                                }))
+                                .then(Commands.literal("off").executes(context -> {
+                                    AiConfig config = AiConfig.get();
+                                    config.vision = false;
+                                    config.save();
+                                    say(context.getSource(), "图片输入已关闭（截图工具会拒绝执行）");
+                                    return 1;
+                                })))
                         .then(Commands.literal("autonomy")
                                 .requires(AiPlayerCommand::isGameMaster)
                                 .executes(context -> {
@@ -162,9 +230,7 @@ public final class AiPlayerCommand {
         MinecraftServer server = source.getServer();
         ServerPlayer player = source.getPlayer();
         ServerLevel level = player != null ? player.level() : server.overworld();
-        BlockPos base = player != null
-                ? player.blockPosition().relative(player.getDirection(), 2)
-                : level.getRespawnData().pos();
+        BlockPos base = player != null ? player.blockPosition() : level.getRespawnData().pos();
         say(source, AiPlayerMod.spawnBot(server, level, base));
         return 1;
     }
@@ -172,16 +238,19 @@ public final class AiPlayerCommand {
     private static void help(CommandSourceStack source) {
         say(source, "AI Player 帮助（/aiplayer ...）");
         say(source, "help — 显示这份帮助");
-        say(source, "spawn — 生成 AI 玩家（开服默认自动生成）");
+        say(source, "spawn — 在附近地表生成 AI 玩家（默认离你 6~16 格，不会叠在你身上）");
         say(source, "remove — 收回 AI 玩家（所有玩家都能用）");
         say(source, "say <文字> — 让 AI 玩家做事或说话");
+        say(source, "name <名字> — 给 AI 玩家改名（1~16 字，在线立即生效）");
+        say(source, "prompt [文字|reset] — 自定义系统提示词（支持 {bot}、{state}）");
+        say(source, "vision on|off — 模型是否支持图片输入（DeepSeek 文本模型请关）");
         say(source, "status — 查看模型、Bot、外部通道状态（管理员）");
         say(source, "autonomy on|off — 自主行动开关（管理员）");
         say(source, "key <Key> / provider <id> / model <名> / baseurl <URL> — 模型配置（管理员）");
         say(source, "bridge token|restart — 外部通道 token / 重启（管理员）");
-        say(source, "外部接入：POST /mcp（MCP JSON-RPC）、GET /tools、POST /call、WS /ws");
-        say(source, "可用能力：截图、移动、挖掘、放置、攻击、背包、装备、进食、丢弃、使用物品、观察实体…");
-        say(source, "配置文件 config/aiplayer.json：autoSpawn / invulnerable / autonomy / bridge");
+        say(source, "外部接入：POST /ask {text}、POST /mcp（MCP）、GET /tools、POST /call、WS /ws");
+        say(source, "可用能力：截图、移动、挖掘、放置、攻击、背包、装备、进食、丢弃、使用物品、观察实体、idle 休眠…");
+        say(source, "配置文件 config/aiplayer.json：autoSpawn / invulnerable / autonomy / vision / systemPrompt / botName");
     }
 
     private static void say(CommandSourceStack source, String message) {

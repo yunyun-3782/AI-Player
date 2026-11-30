@@ -21,7 +21,7 @@ public final class McTools {
         ToolRegistry registry = new ToolRegistry();
 
         registry.register(tool("get_status", "查看 AI 玩家当前的坐标、维度、生命、饱食度、主手物品和附近玩家。", true,
-                schema(new JsonObject()), args -> done(controller().status())));
+                schema(new JsonObject()), args -> done(statusText())));
 
         registry.register(tool("scan_blocks", "扫描周围半径内的方块并统计数量，用来找矿、看周围环境。", true,
                 schema(props(
@@ -93,13 +93,17 @@ public final class McTools {
         registry.register(tool("use_item", "使用主手物品（弓、药水、桶、打火石等），走原版使用逻辑。", false,
                 schema(new JsonObject()), args -> done(controller().useItem())));
 
+        registry.register(tool("idle", "让自己休眠一段时间，期间不做自主行动；玩家再说话会自动唤醒。", false,
+                schema(props(prop("minutes", "整数，休眠分钟数，默认 10，最大 120"))),
+                args -> done(idle(intArg(args, "minutes", 10)))));
+
         registry.register(tool("select_slot", "切换快捷栏选中的格子（0-8）。", false,
                 schema(props(prop("slot", "整数，快捷栏格子 0-8")), "slot"),
                 args -> done(controller().selectSlot(intArg(args, "slot", 0)))));
 
-        registry.register(tool("capture_screenshot", "截取当前游戏画面给自己看。需要至少一个装了本模组的真实玩家在线，图片会直接作为图片消息发给模型。", true,
+        registry.register(tool("capture_screenshot", "截取当前游戏画面给自己看。需要至少一个装了本模组的真实玩家在线，且 config 里 vision=true、模型支持图片。", true,
                 schema(props(prop("max_width", "整数，图片最大宽度，默认 854"))),
-                args -> com.caellab.aiplayer.mc.net.ScreenshotBridge.capture(intArg(args, "max_width", 854))));
+                args -> captureScreenshot(intArg(args, "max_width", 854))));
 
         registry.register(tool("look_at", "让 AI 玩家转头看向某个坐标。", false,
                 schema(props(
@@ -125,6 +129,30 @@ public final class McTools {
             throw new IllegalStateException("AI 玩家还没生成，先用 /aiplayer spawn");
         }
         return controller;
+    }
+
+    private static String idle(int minutes) {
+        String stopped = controller().stop();
+        AiPlayerMod.rest(minutes);
+        return "好，休眠 " + Math.max(1, Math.min(120, minutes)) + " 分钟（" + stopped + "）";
+    }
+
+    private static String statusText() {
+        String status = controller().status();
+        if (AiPlayerMod.isResting()) {
+            status += "\n状态：休眠中（还剩 " + AiPlayerMod.restRemainingSeconds() + " 秒），玩家说话会唤醒";
+        } else if (com.caellab.aiplayer.config.AiConfig.get().autonomy) {
+            status += "\n状态：自主行动中";
+        }
+        return status;
+    }
+
+    private static CompletableFuture<String> captureScreenshot(int maxWidth) {
+        if (!com.caellab.aiplayer.config.AiConfig.get().vision) {
+            return CompletableFuture.failedFuture(new IllegalStateException(
+                    "当前配置 vision=false（模型不支持图片输入），不能截图；管理员可用 /aiplayer vision on 打开"));
+        }
+        return com.caellab.aiplayer.mc.net.ScreenshotBridge.capture(maxWidth);
     }
 
     private static Tool tool(String name, String description, boolean readOnly, JsonObject parameters,

@@ -41,6 +41,7 @@ public final class AiPlayerMod implements ModInitializer {
     public static BridgeServer BRIDGE;
 
     private static long nextAutonomyTick;
+    private static long idleUntilTick;
     private static int deadTicks;
 
     @Override
@@ -54,10 +55,17 @@ public final class AiPlayerMod implements ModInitializer {
             TOOLS = McTools.create();
             AGENT = new AiAgent(new LlmClient(AiConfig::get), new Host(server), AiConfig::get);
             BRIDGE = new BridgeServer(AiConfig::get, TOOLS, AiPlayerMod::worldState,
-                    server::execute, () -> AGENT != null && AGENT.isBusy());
+                    server::execute, () -> AGENT != null && AGENT.isBusy(), text -> {
+                        AiAgent agent = AGENT;
+                        if (agent == null) {
+                            return CompletableFuture.failedFuture(new IllegalStateException("AI 还没准备好"));
+                        }
+                        wake();
+                        return agent.askForReply(text);
+                    });
             BRIDGE.start();
             nextAutonomyTick = server.getTickCount()
-                    + 20L * Math.max(10, AiConfig.get().autonomyIntervalSeconds);
+                    + 20L * Math.max(5, AiConfig.get().autonomyIntervalSeconds);
             if (AiConfig.get().autoSpawn) {
                 spawnBot(server, server.overworld(), server.overworld().getRespawnData().pos());
             }
@@ -68,6 +76,7 @@ public final class AiPlayerMod implements ModInitializer {
                 CONTROLLER.tick();
             }
             tickDeadBot(server);
+            syncBotName();
             tickAutonomy(server);
         });
 
@@ -85,6 +94,7 @@ public final class AiPlayerMod implements ModInitializer {
             BRIDGE = null;
             SERVER = null;
             deadTicks = 0;
+            idleUntilTick = 0;
         });
 
         ServerMessageEvents.CHAT_MESSAGE.register((message, sender, params) -> {
@@ -101,20 +111,62 @@ public final class AiPlayerMod implements ModInitializer {
             }
             String lower = text.toLowerCase(Locale.ROOT);
             String botName = AiConfig.get().botName.toLowerCase(Locale.ROOT);
+            boolean named = !"ai".equals(botName) && lower.contains(botName);
             boolean mentioned = lower.startsWith("ai ")
                     || lower.startsWith("ai:")
                     || lower.startsWith("ai，")
                     || lower.startsWith("@" + botName)
+                    || lower.contains("@" + botName)
                     || lower.startsWith(botName + " ")
-                    || lower.startsWith(botName + "，");
+                    || lower.startsWith(botName + "，")
+                    || named;
             if (mentioned) {
+                wake();
                 agent.ask(sender.getName().getString() + " 说：" + text);
             }
         });
     }
 
     public static String worldState() {
-        return CONTROLLER == null ? "AI 玩家还没生成（默认会自动生成，也可以 /aiplayer spawn）" : CONTROLLER.status();
+        if (CONTROLLER == null) {
+            return "AI 玩家还没生成（默认会自动生成，也可以 /aiplayer spawn）";
+        }
+        StringBuilder sb = new StringBuilder(CONTROLLER.status());
+        if (isResting()) {
+            sb.append("\n状态：休眠中（还剩 ").append(restRemainingSeconds()).append(" 秒），玩家说话会唤醒");
+        } else if (AiConfig.get().autonomy) {
+            sb.append("\n状态：自主行动中");
+        }
+        return sb.toString();
+    }
+
+    /** 让 AI 自己休息一段时间，期间不做自主行动。 */
+    public static void rest(int minutes) {
+        if (SERVER == null) {
+            return;
+        }
+        int clamped = Math.max(1, Math.min(120, minutes));
+        idleUntilTick = SERVER.getTickCount() + clamped * 1200L;
+    }
+
+    /** 玩家找它说话时唤醒。 */
+    public static void wake() {
+        if (SERVER != null) {
+            idleUntilTick = 0;
+            nextAutonomyTick = SERVER.getTickCount()
+                    + 20L * Math.max(5, AiConfig.get().autonomyIntervalSeconds);
+        }
+    }
+
+    public static boolean isResting() {
+        return SERVER != null && SERVER.getTickCount() < idleUntilTick;
+    }
+
+    public static long restRemainingSeconds() {
+        if (SERVER == null || !isResting()) {
+            return 0;
+        }
+        return Math.max(0, (idleUntilTick - SERVER.getTickCount()) / 20L);
     }
 
     /** 没人说话时也自己活动一下；有 API Key 才跑，避免刷失败日志。 */
@@ -124,16 +176,45 @@ public final class AiPlayerMod implements ModInitializer {
         if (!config.autonomy || agent == null || BOT == null || BOT.isDeadOrDying() || BOT.isRemoved()) {
             return;
         }
-        if (config.effectiveApiKey().isEmpty() || agent.isBusy()) {
+        if (isResting() || config.effectiveApiKey().isEmpty() || agent.isBusy()) {
             return;
         }
         long now = server.getTickCount();
         if (now < nextAutonomyTick) {
             return;
         }
-        nextAutonomyTick = now + 20L * Math.max(10, config.autonomyIntervalSeconds);
+        nextAutonomyTick = now + 20L * Math.max(5, config.autonomyIntervalSeconds);
         agent.ask("（自主行动）现在没有玩家指令。先看状态和周围环境，挑一件安全、有意义的小事做，"
-                + "最多两三步，然后简短说一句你在做什么。不要破坏玩家建筑，不要攻击玩家。");
+                + "可以连续做几步直到这件小事完成，然后简短说一句你在做什么。"
+                + "不要破坏玩家建筑，不要攻击玩家；做完就停下，想休息就调用 idle。");
+    }
+
+    /** 配置里的名字被改了就同步重建实体。 */
+    private static void syncBotName() {
+        AiPlayerEntity bot = BOT;
+        AiConfig config = AiConfig.get();
+        if (bot == null || bot.isRemoved() || bot.isDeadOrDying()) {
+            return;
+        }
+        String name = config.botName == null ? "" : config.botName.trim();
+        if (!name.isEmpty() && !name.equals(bot.getName().getString())) {
+            renameBot(name);
+        }
+    }
+
+    public static String renameBot(String name) {
+        if (BOT == null) {
+            return "还没有 AI 玩家";
+        }
+        MinecraftServer server = SERVER;
+        if (server == null) {
+            return "服务器还没启动";
+        }
+        ServerLevel level = BOT.level();
+        BlockPos at = BOT.blockPosition();
+        removeBot();
+        String result = spawnBot(server, level, at, 0, 0);
+        return "已把 AI 玩家改名为 " + name + "，" + result;
     }
 
     /** 不无敌时万一死了，过 5 秒自动收尸并按需重新生成。 */
@@ -159,37 +240,82 @@ public final class AiPlayerMod implements ModInitializer {
     }
 
     public static String spawnBot(MinecraftServer server, ServerLevel level, BlockPos base) {
+        return spawnBot(server, level, base, 6, 16);
+    }
+
+    public static String spawnBot(MinecraftServer server, ServerLevel level, BlockPos base,
+                                  int minDistance, int maxDistance) {
         if (BOT != null && !BOT.isRemoved() && !BOT.isDeadOrDying()) {
             return "AI 玩家已经在世界里了";
         }
         if (BOT != null) {
             removeBot();
         }
-        BlockPos surface = findSafeSpawn(level, base.getX(), base.getZ());
+        BlockPos surface = findSurfaceSpawn(level, base, Math.max(0, minDistance), Math.max(minDistance, maxDistance));
         Vec3 pos = new Vec3(surface.getX() + 0.5, surface.getY(), surface.getZ() + 0.5);
         AiPlayerEntity bot = AiPlayerEntity.create(server, level, AiConfig.get().botName, pos, 0f);
         bot.setPermanentlyInvulnerable(AiConfig.get().invulnerable);
         BOT = bot;
         CONTROLLER = new BotController(server, bot);
-        return "已生成 AI 玩家 " + AiConfig.get().botName;
+        return "已生成 AI 玩家 " + AiConfig.get().botName
+                + " @ (" + surface.getX() + ", " + surface.getY() + ", " + surface.getZ() + ")";
     }
 
-    /** 26.3 的高度图在超平坦下会给出基岩层，直接往上找两格空气 + 脚下实心。 */
-    private static BlockPos findSafeSpawn(ServerLevel level, int x, int z) {
-        for (int y = level.getMinY(); y < level.getMaxY() - 2; y++) {
-            BlockPos feet = new BlockPos(x, y, z);
-            if (!level.getBlockState(feet).getCollisionShape(level, feet).isEmpty()) {
-                continue;
+    /** 在参考点周围找一个真正的地表位置，避免钻进洞穴或和玩家重叠。 */
+    private static BlockPos findSurfaceSpawn(ServerLevel level, BlockPos base, int minDistance, int maxDistance) {
+        for (int radius = Math.max(0, minDistance); radius <= maxDistance; radius++) {
+            int steps = radius <= 0 ? 1 : Math.max(12, radius * 8);
+            for (int i = 0; i < steps; i++) {
+                double angle = 2 * Math.PI * i / steps;
+                int x = base.getX() + (int) Math.round(Math.cos(angle) * radius);
+                int z = base.getZ() + (int) Math.round(Math.sin(angle) * radius);
+                if (base.distSqr(new BlockPos(x, base.getY(), z)) < (double) minDistance * minDistance) {
+                    continue;
+                }
+                BlockPos feet = surfaceAt(level, x, z);
+                if (feet != null) {
+                    return feet;
+                }
             }
-            if (!level.getBlockState(feet.above()).getCollisionShape(level, feet.above()).isEmpty()) {
-                continue;
-            }
-            if (level.getBlockState(feet.below()).getCollisionShape(level, feet.below()).isEmpty()) {
-                continue;
-            }
-            return feet;
         }
-        return new BlockPos(x, level.getMinY() + 2, z);
+        BlockPos fallback = surfaceAt(level, base.getX(), base.getZ());
+        if (fallback != null) {
+            return fallback;
+        }
+        return new BlockPos(base.getX(),
+                level.getHeight(Heightmap.Types.WORLD_SURFACE, base.getX(), base.getZ()),
+                base.getZ());
+    }
+
+    /** 用高度图找地表，再从地表附近上下试探可站立的位置。 */
+    private static BlockPos surfaceAt(ServerLevel level, int x, int z) {
+        int top = level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z);
+        for (int offset = 0; offset <= 4; offset++) {
+            BlockPos feet = new BlockPos(x, top + offset, z);
+            if (isStandable(level, feet)) {
+                return feet;
+            }
+        }
+        for (int offset = 1; offset <= 4; offset++) {
+            BlockPos feet = new BlockPos(x, top - offset, z);
+            if (isStandable(level, feet)) {
+                return feet;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isStandable(ServerLevel level, BlockPos feet) {
+        if (!level.getFluidState(feet).isEmpty() || !level.getFluidState(feet.above()).isEmpty()) {
+            return false;
+        }
+        if (!level.getBlockState(feet).getCollisionShape(level, feet).isEmpty()) {
+            return false;
+        }
+        if (!level.getBlockState(feet.above()).getCollisionShape(level, feet.above()).isEmpty()) {
+            return false;
+        }
+        return !level.getBlockState(feet.below()).getCollisionShape(level, feet.below()).isEmpty();
     }
 
     public static String removeBot() {
@@ -229,7 +355,13 @@ public final class AiPlayerMod implements ModInitializer {
         if (BOT != null) sb.append("）");
         sb.append("\n自主行动：").append(config.autonomy
                         ? "开（每 " + config.autonomyIntervalSeconds + " 秒）" : "关")
-                .append("，无敌：").append(config.invulnerable ? "开" : "关");
+                .append("，无敌：").append(config.invulnerable ? "开" : "关")
+                .append("，图片输入：").append(config.vision ? "开" : "关");
+        sb.append("\n提示词：").append(config.systemPrompt == null || config.systemPrompt.isBlank()
+                ? "内置默认" : "自定义（" + config.systemPrompt.length() + " 字）");
+        if (isResting()) {
+            sb.append("，休眠中（还剩 ").append(restRemainingSeconds()).append(" 秒）");
+        }
         sb.append("\n外部通道：");
         if (BRIDGE != null && BRIDGE.isRunning()) {
             sb.append("http://").append(BRIDGE.address()).append("/tools?token=").append(BRIDGE.token());

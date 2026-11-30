@@ -661,6 +661,7 @@ public final class BotController {
         sb.append("AI 玩家 ").append(bot.getName().getString())
                 .append(" @ (").append(fmt(bot.getX())).append(", ").append(fmt(bot.getY())).append(", ").append(fmt(bot.getZ())).append(")")
                 .append("，维度 ").append(bot.level().dimension().location())
+                .append("，").append(bot.level().canSeeSky(bot.blockPosition()) ? "露天" : "有遮挡")
                 .append("，生命 ").append(fmt(bot.getHealth())).append("/").append(fmt(bot.getMaxHealth()))
                 .append("，饱食度 ").append(bot.getFoodData().getFoodLevel())
                 .append("，主手 ").append(itemId(bot.getMainHandItem()));
