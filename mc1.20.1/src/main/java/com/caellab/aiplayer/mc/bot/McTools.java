@@ -14,13 +14,16 @@ import java.util.function.Function;
  * 版本相关的工具实现。名字/说明/参数 schema 都在这儿，外部桥和内置模型共用。
  */
 public final class McTools {
+    private static final long SCREENSHOT_COOLDOWN_MS = 30_000L;
+    private static long lastScreenshotAt;
+
     private McTools() {
     }
 
     public static ToolRegistry create() {
         ToolRegistry registry = new ToolRegistry();
 
-        registry.register(tool("get_status", "查看 AI 玩家当前的坐标、维度、生命、饱食度、主手物品和附近玩家。", true,
+        registry.register(tool("get_status", "查看 AI 玩家当前的现实时间、游戏时间、坐标、朝向、维度、生命、饱食度、主手物品和附近玩家。", true,
                 schema(new JsonObject()), args -> done(statusText())));
 
         registry.register(tool("scan_blocks", "扫描周围半径内的方块并统计数量，用来找矿、看周围环境。", true,
@@ -101,9 +104,9 @@ public final class McTools {
                 schema(props(prop("slot", "整数，快捷栏格子 0-8")), "slot"),
                 args -> done(controller().selectSlot(intArg(args, "slot", 0)))));
 
-        registry.register(tool("capture_screenshot", "截取当前游戏画面给自己看。需要至少一个装了本模组的真实玩家在线，且 config 里 vision=true、模型支持图片。", true,
-                schema(props(prop("max_width", "整数，图片最大宽度，默认 854"))),
-                args -> captureScreenshot(intArg(args, "max_width", 854))));
+        registry.register(tool("capture_screenshot", "截取当前游戏画面给自己看。需要至少一个装了本模组的真实玩家在线，且 config 里 vision=true、模型支持图片。截图很贵，30 秒内不要重复截。", true,
+                schema(props(prop("max_width", "整数，图片最大宽度，默认 640"))),
+                args -> captureScreenshot(intArg(args, "max_width", 640))));
 
         registry.register(tool("look_at", "让 AI 玩家转头看向某个坐标。", false,
                 schema(props(
@@ -152,6 +155,13 @@ public final class McTools {
             return CompletableFuture.failedFuture(new IllegalStateException(
                     "当前配置 vision=false（模型不支持图片输入），不能截图；管理员可用 /aiplayer vision on 打开"));
         }
+        long now = System.currentTimeMillis();
+        long elapsed = now - lastScreenshotAt;
+        if (elapsed < SCREENSHOT_COOLDOWN_MS) {
+            return CompletableFuture.failedFuture(new IllegalStateException(
+                    "刚截过图，等 " + ((SCREENSHOT_COOLDOWN_MS - elapsed) / 1000 + 1) + " 秒再截；先根据已有信息判断"));
+        }
+        lastScreenshotAt = now;
         return com.caellab.aiplayer.mc.net.ScreenshotBridge.capture(maxWidth);
     }
 

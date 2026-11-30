@@ -27,7 +27,8 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.Vec3;
 
-import java.util.Locale;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 
@@ -44,6 +45,11 @@ public final class AiPlayerMod implements ModInitializer {
     private static long nextAutonomyTick;
     private static long idleUntilTick;
     private static int deadTicks;
+
+    private static final List<String> chatBuffer = new ArrayList<>();
+    private static final int CHAT_BATCH_TICKS = 40;
+    private static final int CHAT_BUFFER_LIMIT = 12;
+    private static long chatFlushTick;
 
     @Override
     public void onInitialize() {
@@ -87,6 +93,7 @@ public final class AiPlayerMod implements ModInitializer {
             tickDeadBot(server);
             syncBotName();
             tickAutonomy(server);
+            tickChat(server);
         });
 
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
@@ -118,21 +125,17 @@ public final class AiPlayerMod implements ModInitializer {
             if (agent == null || BOT == null || !AiConfig.get().autoRespond || text.isBlank()) {
                 return;
             }
-            String lower = text.toLowerCase(Locale.ROOT);
-            String botName = AiConfig.get().botName.toLowerCase(Locale.ROOT);
-            boolean named = !"ai".equals(botName) && lower.contains(botName);
-            boolean mentioned = lower.startsWith("ai ")
-                    || lower.startsWith("ai:")
-                    || lower.startsWith("ai，")
-                    || lower.startsWith("@" + botName)
-                    || lower.contains("@" + botName)
-                    || lower.startsWith(botName + " ")
-                    || lower.startsWith(botName + "，")
-                    || named;
-            if (mentioned) {
-                wake();
-                agent.ask(sender.getName().getString() + " 说：" + text);
+            // 不再只认“ai”关键词：玩家所有聊天都先攒着，等对方说完再交给 AI 自己判断
+            synchronized (chatBuffer) {
+                chatBuffer.add(sender.getName().getString() + "：" + text);
+                while (chatBuffer.size() > CHAT_BUFFER_LIMIT) {
+                    chatBuffer.remove(0);
+                }
             }
+            if (SERVER != null) {
+                chatFlushTick = SERVER.getTickCount() + CHAT_BATCH_TICKS;
+            }
+            wake();
         });
     }
 
@@ -193,9 +196,48 @@ public final class AiPlayerMod implements ModInitializer {
             return;
         }
         nextAutonomyTick = now + 20L * Math.max(5, config.autonomyIntervalSeconds);
-        agent.ask("（自主行动）现在没有玩家指令。先看状态和周围环境，挑一件安全、有意义的小事做，"
-                + "可以连续做几步直到这件小事完成，然后简短说一句你在做什么。"
-                + "不要破坏玩家建筑，不要攻击玩家；做完就停下，想休息就调用 idle。");
+        agent.ask("（自主行动）现在没有玩家指令。先看状态和周围环境，挑一个具体、能在几分钟内完成的小目标"
+                + "（例如砍几个木头、走到附近一个地方、找一种方块），然后连续调用工具直到完成。"
+                + "不要反复查看同一个状态，不要只转头看；一步做完就立刻做下一步。"
+                + "需要等方块或怪物变化时才用 wait，不要用 wait 拖时间。"
+                + "不要破坏玩家建筑，不要攻击玩家；完成后用一句话说结果，想休息就调用 idle。");
+    }
+
+    /** 玩家聊天先攒 2 秒，连着发多条也一起看；由 AI 自己决定回不回、回几条。 */
+    private static void tickChat(MinecraftServer server) {
+        AiAgent agent = AGENT;
+        AiConfig config = AiConfig.get();
+        if (agent == null || BOT == null || !config.autoRespond) {
+            synchronized (chatBuffer) {
+                chatBuffer.clear();
+            }
+            return;
+        }
+        if (agent.isBusy() || server.getTickCount() < chatFlushTick) {
+            return;
+        }
+        List<String> batch;
+        synchronized (chatBuffer) {
+            if (chatBuffer.isEmpty()) {
+                return;
+            }
+            batch = new ArrayList<>(chatBuffer);
+            chatBuffer.clear();
+        }
+        StringBuilder prompt = new StringBuilder("（玩家聊天，可能连着发了好几条）\n");
+        for (String line : batch) {
+            prompt.append("- ").append(line).append("\n");
+        }
+        prompt.append("\n请像普通玩家一样决定要不要回复。");
+        if (!server.isDedicatedServer()) {
+            prompt.append("现在是单人/局域网，通常都应该回一句。");
+        } else {
+            prompt.append("如果是在对你说就回，明显与你无关可以不回。");
+        }
+        prompt.append("想回复可以调用 send_chat（可以分多条，但每条要说完整，别刷屏），也可以直接给最终回复；"
+                + "不想回就只输出 [不回复]。");
+        wake();
+        agent.askChat(prompt.toString());
     }
 
     /** 配置里的名字被改了就同步重建实体。 */

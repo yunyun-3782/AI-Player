@@ -19,6 +19,8 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -38,6 +40,7 @@ import java.util.concurrent.CompletableFuture;
 public final class BotController {
     private static final int MAX_PATH_NODES = 6000;
     private static final int MAX_PATH_RADIUS = 48;
+    private static final DateTimeFormatter CLOCK_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
     private final MinecraftServer server;
     private final AiPlayerEntity bot;
@@ -664,6 +667,13 @@ public final class BotController {
                 .append("，生命 ").append(fmt(bot.getHealth())).append("/").append(fmt(bot.getMaxHealth()))
                 .append("，饱食度 ").append(bot.getFoodData().getFoodLevel())
                 .append("，主手 ").append(itemId(bot.getMainHandItem()));
+        long dayTime = bot.level().getOverworldClockTime();
+        long day = dayTime / 24000L;
+        int clock = (int) ((dayTime % 24000L + 6000L) % 24000L);
+        sb.append("，游戏时间 第").append(day + 1).append("天 ")
+                .append(String.format(Locale.ROOT, "%02d:%02d", clock / 1000, clock % 1000 * 60 / 1000))
+                .append("，现实时间 ").append(LocalDateTime.now().format(CLOCK_FORMAT))
+                .append("，朝向 ").append(facing());
         if (moveFuture != null) {
             sb.append("，正在移动（还剩 ").append(Math.max(0, path.size() - pathIndex)).append(" 格）");
         }
@@ -682,6 +692,26 @@ public final class BotController {
         }
         sb.append("，附近玩家：").append(nearby.isEmpty() ? "无" : String.join("、", nearby));
         return sb.toString();
+    }
+
+    private String facing() {
+        float yaw = bot.getYRot() % 360.0f;
+        if (yaw < 0) {
+            yaw += 360.0f;
+        }
+        String direction;
+        if (yaw >= 315.0f || yaw < 45.0f) {
+            direction = "南";
+        } else if (yaw < 135.0f) {
+            direction = "西";
+        } else if (yaw < 225.0f) {
+            direction = "北";
+        } else {
+            direction = "东";
+        }
+        float pitch = bot.getXRot();
+        String vertical = pitch < -30.0f ? "抬头" : pitch > 30.0f ? "低头" : "平视";
+        return direction + "（yaw " + fmt(yaw) + "°, pitch " + fmt(pitch) + "°, " + vertical + "）";
     }
 
     public String inventory() {

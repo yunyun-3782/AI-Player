@@ -13,7 +13,9 @@ import com.google.gson.JsonParser;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
 
@@ -30,7 +32,11 @@ public final class AiAgent {
     private final Supplier<AiConfig> config;
     private final List<ChatMessage> history = new ArrayList<>();
     private final Deque<Turn> queue = new ArrayDeque<>();
+    private final Map<String, Integer> turnRepeats = new HashMap<>();
     private CompletableFuture<String> turnReply;
+    private volatile boolean turnAutoReply = true;
+    private volatile boolean turnSentChat;
+    private volatile int turnMaxRounds = 16;
     private boolean busy;
 
     public AiAgent(LlmClient llm, AgentHost host, Supplier<AiConfig> config) {
@@ -43,7 +49,18 @@ public final class AiAgent {
         if (text == null || text.isBlank()) {
             return;
         }
-        enqueue(text, null);
+        enqueue(text, null, true, config.get().maxToolRounds);
+    }
+
+    /**
+     * 玩家聊天监听：只给几步工具预算，最终文本不自动发聊天栏，
+     * 由模型自己决定是否调用 send_chat 回复（可以分多条）。
+     */
+    public void askChat(String text) {
+        if (text == null || text.isBlank()) {
+            return;
+        }
+        enqueue(text, null, false, Math.min(4, Math.max(1, config.get().maxToolRounds)));
     }
 
     /** 外部接口用：等这一轮说完，把回复文本返回。忙的时候直接拒绝，不排队。 */
@@ -57,15 +74,15 @@ public final class AiAgent {
             }
         }
         CompletableFuture<String> future = new CompletableFuture<>();
-        enqueue(text, future);
+        enqueue(text, future, true, config.get().maxToolRounds);
         return future;
     }
 
-    private void enqueue(String text, CompletableFuture<String> reply) {
+    private void enqueue(String text, CompletableFuture<String> reply, boolean autoReply, int maxRounds) {
         synchronized (this) {
             if (busy) {
                 if (queue.size() < 3) {
-                    queue.add(new Turn(text, reply));
+                    queue.add(new Turn(text, reply, autoReply, maxRounds));
                 } else if (reply != null) {
                     reply.completeExceptionally(new IllegalStateException("排队太多了"));
                 }
@@ -73,6 +90,10 @@ public final class AiAgent {
             }
             busy = true;
             turnReply = reply;
+            turnAutoReply = autoReply;
+            turnSentChat = false;
+            turnMaxRounds = maxRounds;
+            turnRepeats.clear();
         }
         startTurn(text);
     }
@@ -80,6 +101,7 @@ public final class AiAgent {
     public synchronized void reset() {
         history.clear();
         queue.clear();
+        turnRepeats.clear();
         if (turnReply != null) {
             turnReply.completeExceptionally(new IllegalStateException("AI 已重置"));
             turnReply = null;
@@ -104,8 +126,12 @@ public final class AiAgent {
             finish("读配置失败：" + rootMessage(t), true);
             return;
         }
-        if (round > cfg.maxToolRounds) {
-            finish("（工具调用轮次到上限了，先停一下）", true);
+        if (round > turnMaxRounds) {
+            if (turnAutoReply) {
+                summarize();
+            } else {
+                finish("", false);
+            }
             return;
         }
 
@@ -127,6 +153,8 @@ public final class AiAgent {
     }
 
     private void handleResponse(LlmResponse response, int round) {
+        // 图片只喂给紧接截图的那一次请求，之后从历史里去掉，避免每步都重复计费
+        dropImages();
         history.add(ChatMessage.assistant(response.text(), response.toolCalls()));
         if (response.toolCalls().isEmpty()) {
             String text = response.text().isBlank() ? "（模型没说话）" : response.text();
@@ -134,6 +162,17 @@ public final class AiAgent {
             return;
         }
         runTools(response.toolCalls(), 0, round, new ArrayList<>());
+    }
+
+    private void dropImages() {
+        synchronized (history) {
+            for (int i = 0; i < history.size(); i++) {
+                ChatMessage message = history.get(i);
+                if (message.role == ChatMessage.Role.USER && !message.images.isEmpty()) {
+                    history.set(i, ChatMessage.user(message.text));
+                }
+            }
+        }
     }
 
     private void runTools(List<ToolCall> calls, int index, int round, List<String> images) {
@@ -152,6 +191,19 @@ public final class AiAgent {
             return;
         }
 
+        String signature = call.name() + "|" + (call.arguments() == null ? "" : call.arguments());
+        boolean repeatable = "wait".equals(call.name()) || "idle".equals(call.name());
+        int repeats = repeatable ? 0 : turnRepeats.merge(signature, 1, Integer::sum);
+        if (repeats >= 4) {
+            history.add(ChatMessage.tool(call.id(), call.name(), "这一步已经重复太多次，先停下。"));
+            if (turnAutoReply) {
+                summarize();
+            } else {
+                finish("", false);
+            }
+            return;
+        }
+
         CompletableFuture<String> future;
         try {
             future = host.runTool(call.name(), args);
@@ -160,6 +212,9 @@ public final class AiAgent {
         }
 
         future.whenComplete((result, error) -> {
+            if ("send_chat".equals(call.name()) && error == null) {
+                turnSentChat = true;
+            }
             String content = error != null
                     ? "工具执行失败：" + rootMessage(error)
                     : (result == null ? "" : result);
@@ -189,10 +244,13 @@ public final class AiAgent {
     }
 
     private void finish(String text, boolean error) {
-        replyOnGameThread(text);
+        boolean autoReply;
+        boolean sentChat;
         CompletableFuture<String> reply;
         Turn next;
         synchronized (this) {
+            autoReply = turnAutoReply;
+            sentChat = turnSentChat;
             reply = turnReply;
             turnReply = null;
             busy = false;
@@ -200,7 +258,23 @@ public final class AiAgent {
             if (next != null) {
                 busy = true;
                 turnReply = next.reply;
+                turnAutoReply = next.autoReply;
+                turnSentChat = false;
+                turnMaxRounds = next.maxRounds;
+                turnRepeats.clear();
             }
+        }
+        // 聊天监听轮次不自动发最终文本；但如果模型没调用 send_chat、又给了像样的回复，
+        // 仍然替它发出去。明确输出 [不回复] 才算选择沉默。
+        boolean skip = text == null || text.isBlank()
+                || "[不回复]".equals(text.trim()) || "[skip]".equalsIgnoreCase(text.trim());
+        if (sentChat) {
+            autoReply = false;
+        } else if (!autoReply && !skip) {
+            autoReply = true;
+        }
+        if (autoReply) {
+            replyOnGameThread(text);
         }
         if (reply != null) {
             reply.complete(text);
@@ -208,6 +282,31 @@ public final class AiAgent {
         if (next != null) {
             startTurn(next.text);
         }
+    }
+
+    /** 工具轮次到上限时，不再发那句突兀的“上限了”，关掉工具让模型自己收个尾。 */
+    private void summarize() {
+        AiConfig cfg;
+        try {
+            cfg = config.get();
+        } catch (Throwable t) {
+            finish("（这一轮做太久了，先停一下）", true);
+            return;
+        }
+        List<ChatMessage> snapshot;
+        synchronized (history) {
+            snapshot = List.copyOf(history);
+        }
+        String prompt = systemPrompt(cfg) + "\n\n（工具调用已经到上限，不要再调用工具，"
+                + "用一两句话总结刚才做了什么、现在情况如何。）";
+        llm.chat(prompt, snapshot, List.of()).whenComplete((response, error) -> {
+            String text = error != null || response == null ? "" : response.text();
+            if (text == null || text.isBlank()) {
+                text = "（这一轮做太久了，先停一下）";
+            }
+            history.add(ChatMessage.assistant(text, List.of()));
+            finish(text, false);
+        });
     }
 
     private void replyOnGameThread(String text) {
@@ -238,22 +337,23 @@ public final class AiAgent {
                 你能通过工具观察世界和执行动作，工具返回的内容是唯一可靠的事实来源。
 
                 规则：
-                1. 用简体中文、像普通玩家一样简短聊天，1~3 句，不要 Markdown，不要客套话。
+                1. 用简体中文、像普通玩家一样简短聊天，1~3 句，一次说完整，不要只发半句；不要 Markdown，不要客套话。
                 2. 没调用工具就不要声称自己走了、挖了、放了或打了；失败就如实说失败。
-                3. 需要位置先看状态或找方块；不确定就再查一次，别猜坐标。
+                3. 当前状态里的现实时间、游戏时间、坐标、朝向每一步都会自动刷新；需要更细的信息用 get_status。
                 4. 只动玩家明确要求的东西，不要主动伤害玩家或破坏建筑。
-                5. 可以一次调用多个互不依赖的工具；有先后依赖时按顺序调用，每步用结果确认后再继续。
-                6. 想做长一点的事就连续调用工具，直到这件小事完成或失败，不要做一步就停。
+                5. 可以一次调用多个互不依赖的工具；有先后依赖时立刻按顺序继续，不要每步都停下来等人说话。
+                6. 想做长一点的事就连续调用工具，直到完成或失败；不要反复查同一个状态，不要只转头看。需要等方块/怪物变化时才用 wait，不要用 wait 拖时间。
                 7. 想休息时调用 idle（休眠）；玩家再找你说话会自动唤醒。
-                8. 想看画面时调用 capture_screenshot（需要真实玩家客户端在线、config 里 vision=true）；看不到图就根据工具文字判断。
-                9. 自主行动时挑安全、有意义的小事做，做完就停，不要刷屏。
+                8. 截图很贵：只有确实需要看画面时才调用 capture_screenshot，30 秒内不要重复截；看不到图就根据工具文字判断。
+                9. 自主行动时先定一个具体小目标，连续做完再停，不要刷屏。
+                10. 玩家聊天监听时想主动说话可以用 send_chat，直接给最终回复也会发出去；不想回就只输出 [不回复]。
 
                 当前状态：
                 %s
                 """.formatted(cfg.botName, state);
     }
 
-    private record Turn(String text, CompletableFuture<String> reply) {
+    private record Turn(String text, CompletableFuture<String> reply, boolean autoReply, int maxRounds) {
     }
 
     private void trimHistory() {
