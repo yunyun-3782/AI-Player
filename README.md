@@ -9,11 +9,14 @@ Minecraft 里的 AI 玩家：内置模型调用，也能让外部 Agent 接管�
 ## 能做什么
 
 - 聊天：听玩家说话并按需求行动，任务没做完会自己接着做
-- 生存：挖矿、连续采集、放置方块、攻击附近目标、吃东西、换装备、丢东西
-- 感知：状态里带坐标、朝向、血量、饥饿、背包和周围实体；怪靠近或你挨打时会主动告诉它
+- 生存：挖矿、连续采集、放置方块、攻击附近目标、吃东西、换装备、丢东西、逃跑、垫柱子
+- 感知：状态里带坐标、朝向、血量、饥饿、背包摘要、装备、周围实体；怪靠近或你挨打时会主动告诉它
 - 反射：被打会还手、血少会退开、饿了会找东西吃，不用等模型判断
 - 视觉：`capture_screenshot` 截当前画面，给支持图片输入的模型看
-- 计划：`run_plan` 一次执行多步脚本（走、挖、放、打、等）
+- 计划：`run_plan` 一次执行多步脚本（走、挖、放、打、合成、垫柱、睡觉、等）
+- 长期记忆：在 `config/aiplayer/memory/` 下自己写主题记忆、流水账、技能库和交接文档；有 `profile.md` 写自己的性格和关系
+- 时间线：每条对话和工具结果都带真实时间戳，事件时间线可查聊天、受伤、死亡、重生、任务
+- 背包可见：每轮状态里带背包摘要、选中格、护甲和主手；容器内容可以直接读取和存取
 - 外部接管：本地 HTTP、WebSocket、MCP 通道，别的 Agent 也能调用同一套工具
 
 ## 安装
@@ -44,7 +47,35 @@ Minecraft 里的 AI 玩家：内置模型调用，也能让外部 Agent 接管�
 | `/aiplayer thinking auto\|on\|off` | 思考模式（DeepSeek 系） |
 | `/aiplayer prompt <内容>` / `reset` | 自定义系统提示词 |
 | `/aiplayer status` | 查看当前配置与状态 |
+| `/aiplayer memory [list\|read <名字>\|handover\|clear [force]]` | 查看 / 读 / 写交接 / 清空长期记忆 |
+| `/aiplayer reset [force]` | 清空短期对话（先写交接，长期记忆不动） |
+| `/aiplayer profile` | 查看 AI 自己维护的档案 |
 | `/aiplayer bridge token` / `restart` | 外部通道的 token / 重启通道 |
+
+## 长期记忆
+
+AI 的记忆是 `config/aiplayer/` 下的一组普通 Markdown 文件，重启、死亡、换世界都还在：
+
+```text
+config/aiplayer/
+  profile.md             AI 自己的档案：性格、说话方式、和玩家的关系、长期目标
+  waypoints.json         记过的地点（家、矿洞、箱子……）
+  memory/
+    MEMORY.md            自动生成的索引，别手改
+    handover.md          交接文档：清空记忆前把"当前人生"写在这里
+    journal/YYYY-MM-DD.md 按天的流水账（自动写）
+    *.md                 主题记忆：事实、约定、地点、经历、技能（type: skill）
+```
+
+- AI 用 `memory_write` / `memory_append` / `memory_search` / `memory_delete` 自己整理，`profile_write` 改自己的档案
+- 短期对话超预算被裁掉时，旧消息先归档进 `journal`，并提醒 AI 把重要内容整理成主题记忆
+- `/aiplayer memory clear` 会先让 AI 写 `handover.md`，写成功才清空主题记忆；`force` 才硬清
+- `handover.md` 会在每次请求里带摘要；AI 也可以用 `handover_read` 读全文
+- 把跑成功的 `run_plan` 脚本用 `skill_save` 存成技能，下次 `skill_run` 直接复用
+
+## 工具
+
+一共 60 多个，按用途分：状态与时间线（`get_status`、`get_timeline`、`get_chat_history`）、背包与装备（`get_inventory`、`get_equipment`、`count_item`、`equip_best_armor`）、移动与寻路（`move_to`、`go_to_player`、`waypoint_goto`、`flee`、`pillar_up`）、采集与建造（`mine_block`、`collect_block`、`place_block`、`dig_down`、`craft`）、容器（`container_read` / `take` / `put`）、生存（`eat`、`sleep`、`use_block`、`use_item`）、战斗（`attack_nearby`、`flee`）、记忆与档案（`memory_*`、`profile_*`、`handover_*`、`skill_*`）、任务（`set_task`、`finish_task`）、截图。完整列表可以从 `/tools` 或 MCP 的 `tools/list` 拿。
 
 ## 外部 Agent 通道
 
@@ -59,8 +90,11 @@ token 用 `/aiplayer bridge token` 查看。通道只监听本机，别把端口
 ## 已知限制
 
 - 行为靠模型判断，复杂任务会失败、会走错路；模型调用花的是你自己的额度
+- 记忆文件会拼进每次请求，写太多会变慢、变贵；主题化、短一点更好
 - 截图会发给模型供应商，纯文本模型请在配置里关掉 `vision`
 - 寻路用的是原版玩家物理，复杂地形仍可能卡住，卡住时会自己重算路径
+- 3x3 合成需要附近 5 格内有看得见的工作台（2x2 的木板/木棍/工作台直接合）；容器操作要求伸手够得着、视线不被挡
+- 死亡后默认 5 秒自动重生（`autoSpawn` 关掉就不会重生），掉落物留在死亡地点
 
 ## 许可证
 

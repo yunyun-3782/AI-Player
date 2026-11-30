@@ -5,6 +5,7 @@ import com.caellab.aiplayer.llm.ChatMessage;
 import com.caellab.aiplayer.llm.LlmClient;
 import com.caellab.aiplayer.llm.LlmResponse;
 import com.caellab.aiplayer.llm.ToolCall;
+import com.caellab.aiplayer.memory.MemoryStore;
 import com.caellab.aiplayer.tools.ToolSpec;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -32,12 +33,14 @@ public final class AiAgent {
     private static final int ACTION_GAP_TICKS = 3;
     /** 单条工具结果最多留这么多字，scan/find 那种长输出没必要每轮都重发。 */
     private static final int TOOL_RESULT_LIMIT = 1200;
-    /** 历史总字数预算，超了就从最老的整段对话开始丢。 */
-    private static final int HISTORY_CHAR_BUDGET = 20000;
+    /** 读记忆/时间线/聊天这种「模型主动要的信息」允许更长，不然读了个寂寞。 */
+    private static final int TOOL_RESULT_LIMIT_LONG = 8000;
+    /** 交接文档是「另一个人生」，允许读全文。 */
+    private static final int TOOL_RESULT_LIMIT_HANDOVER = 16000;
+    /** 历史总字数预算，超了就从最老的整段对话开始丢（丢之前归档进 journal）。 */
+    private static final int HISTORY_CHAR_BUDGET = 30000;
     /** 一个任务最多自动接着做多少轮，防止模型自己把自己锁死在死循环里。 */
-    private static final int MAX_TASK_CONTINUES = 12;
-    /** 一个任务最多持续多久（毫秒），超了就收尾等玩家。 */
-    private static final long TASK_MAX_MILLIS = 10 * 60 * 1000L;
+    private static final int MAX_TASK_CONTINUES = 30;
     /** 两次自动续跑之间歇多久（tick），给玩家插话的机会。 */
     private static final int TASK_CONTINUE_TICKS = 60;
     /** 模型漏在正文里的 <||DSML||>parameter 标记。 */
@@ -66,6 +69,10 @@ public final class AiAgent {
     private volatile String task;
     private volatile long taskSince;
     private volatile int taskContinues;
+    /** 有旧对话被归档进 journal，下一轮提醒模型整理进长期记忆。 */
+    private volatile boolean pendingMemoryDigest;
+    /** 死亡/重生/上线这种系统事件先攒着，等当前工具链跑完再插进对话，别打断 tool_call 配对。 */
+    private final List<String> pendingEvents = new ArrayList<>();
 
     public AiAgent(LlmClient llm, AgentHost host, Supplier<AiConfig> config) {
         this.llm = llm;
@@ -118,6 +125,7 @@ public final class AiAgent {
         task = text;
         taskSince = System.currentTimeMillis();
         taskContinues = 0;
+        Timeline.get().record("task", "新任务：" + text);
     }
 
     /** 任务收尾：完成、失败、或者被别的目标替代。 */
@@ -128,6 +136,8 @@ public final class AiAgent {
         if (goal == null) {
             return "当前没有挂着的任务";
         }
+        Timeline.get().record("task", "任务结束：" + shortGoal(goal)
+                + (result == null || result.isBlank() ? "" : "（" + shortLine(result) + "）"));
         return "任务已结束：" + goal + (result == null || result.isBlank() ? "" : "（" + result + "）");
     }
 
@@ -196,6 +206,10 @@ public final class AiAgent {
         history.clear();
         queue.clear();
         turnRepeats.clear();
+        synchronized (pendingEvents) {
+            pendingEvents.clear();
+        }
+        pendingMemoryDigest = false;
         task = null;
         taskContinues = 0;
         if (turnReply != null) {
@@ -215,9 +229,43 @@ public final class AiAgent {
     }
 
     private void startTurn(String text) {
-        history.add(ChatMessage.user(text));
+        List<String> events;
+        synchronized (pendingEvents) {
+            events = new ArrayList<>(pendingEvents);
+            pendingEvents.clear();
+        }
+        synchronized (history) {
+            // 死亡/重生这类事件不能在工具调用中间插话，等这一轮真正结束时再放进来
+            for (String event : events) {
+                history.add(ChatMessage.user(stamp(event)));
+            }
+            history.add(ChatMessage.user(stamp(text)));
+        }
         trimHistory();
         step(0);
+    }
+
+    private void queueEvent(String text) {
+        if (text == null || text.isBlank()) {
+            return;
+        }
+        synchronized (pendingEvents) {
+            pendingEvents.add(text);
+            while (pendingEvents.size() > 6) {
+                pendingEvents.remove(0);
+            }
+        }
+    }
+
+    /** 每条对话/工具结果前都打上真实时间，跨回合也能拼出先后顺序。 */
+    private String stamp(String text) {
+        String tag;
+        try {
+            tag = host.clockTag();
+        } catch (Throwable t) {
+            tag = Timeline.clock(System.currentTimeMillis());
+        }
+        return "[" + tag + "] " + (text == null ? "" : text);
     }
 
     private void step(int round) {
@@ -237,6 +285,13 @@ public final class AiAgent {
             return;
         }
         if (round > turnMaxRounds) {
+            if (turnAutoReply && task != null) {
+                // 还在做长期任务：这不是「做太久了」，只是这一段的工具步数用完了。
+                // 记个检查点直接收尾，任务续跑会把模型叫回来接着干，玩家看不到那句扫兴的话。
+                checkpoint();
+                finish("", false);
+                return;
+            }
             if (turnAutoReply) {
                 summarize();
             } else {
@@ -273,6 +328,9 @@ public final class AiAgent {
             calls = parseToolMarkup(response.text());
         }
         history.add(ChatMessage.assistant(text, calls, response.reasoning()));
+        if (calls.isEmpty() && !text.isBlank()) {
+            Timeline.get().record("ai", shortLine(text));
+        }
         if (calls.isEmpty()) {
             finish(text.isBlank() ? "（模型没说话）" : text, false);
             return;
@@ -393,7 +451,8 @@ public final class AiAgent {
                     ? "工具执行失败：" + rootMessage(error)
                     : (result == null ? "" : result);
             content = extractImages(content, images);
-            history.add(ChatMessage.tool(call.id(), call.name(), truncate(content)));
+            history.add(ChatMessage.tool(call.id(), call.name(),
+                    truncate(stamp(content), limitFor(call.name()))));
             if (index + 1 >= calls.size()) {
                 runTools(calls, index + 1, round, images);
                 return;
@@ -405,14 +464,33 @@ public final class AiAgent {
     }
 
     /** 工具结果太长就截断，不然每轮重发整段历史会把请求拖到几十秒。 */
-    private static String truncate(String text) {
+    private static String truncate(String text, int limit) {
         if (text == null) {
             return "";
         }
-        if (text.length() <= TOOL_RESULT_LIMIT) {
+        if (text.length() <= limit) {
             return text;
         }
-        return text.substring(0, TOOL_RESULT_LIMIT) + "…（结果太长，已截断）";
+        return text.substring(0, limit) + "…（结果太长，已截断）";
+    }
+
+    /** 主动查资料的工具有更长的配额，动作类工具保持短。 */
+    private static int limitFor(String toolName) {
+        if (toolName == null) {
+            return TOOL_RESULT_LIMIT;
+        }
+        return switch (toolName) {
+            case "handover_read" -> TOOL_RESULT_LIMIT_HANDOVER;
+            case "memory_read", "memory_list", "memory_search", "profile_read",
+                 "journal_read", "skill_list", "get_timeline", "get_chat_history", "get_inventory",
+                 "get_equipment", "container_read" -> TOOL_RESULT_LIMIT_LONG;
+            default -> TOOL_RESULT_LIMIT;
+        };
+    }
+
+    private static String shortLine(String text) {
+        String oneLine = text.replace('\n', ' ').trim();
+        return oneLine.length() > 120 ? oneLine.substring(0, 120) + "…" : oneLine;
     }
 
     /** 把工具结果里的 @@IMAGE@@base64 抽走，避免整段 base64 留在对话历史里。 */
@@ -495,6 +573,20 @@ public final class AiAgent {
      * 任务还没收尾就隔一会儿把模型叫回来接着做。
      * 玩家中途说话会插到前面（队列），任务不会被丢掉。
      */
+    /** 回合预算用完但任务没完：把进度落一笔，下一次续跑从工具结果接着做。 */
+    private void checkpoint() {
+        String goal = task;
+        String note = "回合检查点：这一段的工具步数用完了，任务「" + (goal == null ? "" : goal)
+                + "」还没结束，马上分下一段继续。";
+        synchronized (history) {
+            history.add(ChatMessage.user(stamp("（系统检查点）" + note + "别当成任务失败，也别重新开始，接着上次的位置做。")));
+        }
+        Timeline.get().record("task", note);
+        if (MemoryStore.ready()) {
+            MemoryStore.get().journalAppend(note);
+        }
+    }
+
     private void scheduleTaskContinue() {
         synchronized (this) {
             if (task == null || busy) {
@@ -510,6 +602,7 @@ public final class AiAgent {
         if (!cfg.taskLoop) {
             return;
         }
+        long maxMillis = Math.max(1, cfg.taskMaxMinutes) * 60_000L;
         host.delayTicks(TASK_CONTINUE_TICKS).whenComplete((ignored, error) -> {
             if (error != null) {
                 return;
@@ -522,17 +615,24 @@ public final class AiAgent {
                     return;
                 }
             }
-            if (taskContinues >= MAX_TASK_CONTINUES || System.currentTimeMillis() - taskSince > TASK_MAX_MILLIS) {
+            if (taskContinues >= MAX_TASK_CONTINUES || System.currentTimeMillis() - taskSince > maxMillis) {
                 synchronized (this) {
                     task = null;
                     taskContinues = 0;
                 }
-                replyOnGameThread("（「" + shortGoal(goal) + "」先做到这儿，要继续就再说一声）");
+                String note = "任务「" + shortGoal(goal) + "」做到时间上限，进度已经写进 journal，先歇下来等玩家。";
+                Timeline.get().record("task", note);
+                if (MemoryStore.ready()) {
+                    MemoryStore.get().journalAppend(note);
+                }
+                replyOnGameThread("（「" + shortGoal(goal) + "」先做到这儿，进度我记下了；要继续就叫我）");
                 return;
             }
             taskContinues++;
             enqueue("（接着做上一个任务，没有新指令）目标：" + goal
-                    + "\n直接做下一步，别问我、别停下来等，也别只说「卡住了」。"
+                    + "\n你上次做到哪、手里有什么、周围什么情况，前面的工具结果和时间戳里都有；"
+                    + "先看最近几条工具结果再动手，不要从头重来。"
+                    + "直接做下一步，别问我、别停下来等，也别只说「卡住了」。"
                     + "同一个办法失败两次就换一种：挖开挡路的方块、绕路、拆成小步、先放个方块垫脚。"
                     + "真做不下去就用 finish_task 说明卡在哪。", null, true, cfg.maxToolRounds, true, false);
         });
@@ -548,7 +648,7 @@ public final class AiAgent {
         try {
             cfg = config.get();
         } catch (Throwable t) {
-            finish("（这一轮做太久了，先停一下）", true);
+            finish("（读配置失败，先停一下）", true);
             return;
         }
         List<ChatMessage> snapshot;
@@ -556,11 +656,11 @@ public final class AiAgent {
             snapshot = List.copyOf(history);
         }
         String prompt = systemPrompt(cfg) + "\n\n（工具调用已经到上限，不要再调用工具，"
-                + "用一两句话总结刚才做了什么、现在情况如何。）";
+                + "用一两句话总结刚才做了什么、现在情况如何、有没有要记进长期记忆的事。）";
         llm.chat(prompt, snapshot, List.of(), Boolean.FALSE).whenComplete((response, error) -> {
             String text = error != null || response == null ? "" : stripToolMarkup(response.text());
             if (text == null || text.isBlank()) {
-                text = "（这一轮做太久了，先停一下）";
+                text = "（先停一下；要继续就说一声）";
             }
             history.add(ChatMessage.assistant(text, List.of()));
             finish(text, false);
@@ -606,13 +706,32 @@ public final class AiAgent {
             state = "（读不到世界状态：" + rootMessage(t) + "）";
         }
         String goal = taskLine();
+        String clock;
+        try {
+            clock = host.clockTag();
+        } catch (Throwable t) {
+            clock = Timeline.clock(System.currentTimeMillis());
+        }
+        String memory = "";
+        try {
+            if (MemoryStore.ready()) {
+                memory = MemoryStore.get().briefing();
+            }
+        } catch (Throwable ignored) {
+        }
+        String events = Timeline.get().brief(8);
+        boolean digest = pendingMemoryDigest;
+        pendingMemoryDigest = false;
         String custom = cfg.systemPrompt == null ? "" : cfg.systemPrompt.trim();
         if (!custom.isEmpty()) {
             String text = custom.replace("{bot}", cfg.botName).replace("{state}", state);
             if (!custom.contains("{state}")) {
                 text = text + "\n\n当前状态：\n" + state;
             }
-            return goal.isEmpty() ? text : text + "\n\n" + goal;
+            return text + "\n\n当前时间：" + clock + memory
+                    + (events.isEmpty() ? "" : "\n【最近事件】\n" + events)
+                    + (digest ? "\n（提醒：有一段旧对话被归档进 journal，重要内容请用 memory_write 整理。）" : "")
+                    + (goal.isEmpty() ? "" : "\n\n" + goal);
         }
         return """
                 你是 Minecraft 服务器里的 AI 玩家「%s」，和玩家一起玩。
@@ -621,30 +740,47 @@ public final class AiAgent {
                 规则：
                 1. 用简体中文、像普通玩家一样简短聊天，1~3 句，一次说完整，不要只发半句；不要 Markdown，不要客套话。
                 2. 没调用工具就不要声称自己走了、挖了、放了或打了；失败就如实说失败。
-                3. 当前状态每一步都会自动刷新：时间、坐标、朝向、生命、饱食度、附近活物、附近玩家坐标、伤害记录。
-                   需要更细的信息再用 get_status、scan_entities、get_recent_damage。
+                3. 当前状态每一步都会自动刷新：时间、坐标、朝向、生命、饱食度、背包和装备摘要、附近活物、附近玩家坐标、伤害记录。
+                   需要更细的信息再用 get_status、get_inventory、get_equipment、scan_entities。
                 4. 只动玩家明确要求的东西，不要主动伤害玩家或破坏建筑。
                 5. 砍树、挖矿脉这种「同一种方块连着挖」用 collect_block，一次说清要几个；不要一格一格调 mine_block。
                 6. 多步任务（砍木头→走回来→放好、挖下去→铺地板）写成 run_plan 脚本一次交出去，本地会按顺序跑完。
-                7. 挖掘速度取决于主手工具，空手挖石头不掉东西；要石头先弄把镐。
+                7. 挖掘速度取决于主手工具，空手挖石头不掉东西；要石头先弄把镐。没工具就 craft，附近要有工作台。
                 8. 可以一次调用多个互不依赖的工具；有先后依赖时立刻按顺序继续，不要每步都停下来等人说话。
                 9. 要花几步才能做完的事，第一件事调用 set_task 把目标记下来；做完了再用 finish_task 收尾。
                    任务没完成就继续做，不要停在半路等玩家催；同一个办法失败两次就换一种（挖开挡路方块、绕路、拆小步），
-                   不要只说「卡住了」就停下。
-                10. 血量少了先看状态里的「伤害记录」：谁打的、打掉多少、从哪来。打不过就先跑开或垫高，不要站着挨打。
+                   不要只说「卡住了」就停下。步数预算用完了会自动分下一段继续，进度不会丢。
+                10. 血量少了先看状态里的「伤害记录」：谁打的、打掉多少、从哪来。打不过就先跑开、flee 或 pillar_up 垫高，不要站着挨打。
                 11. 「附近」里标了「正打你」的敌对生物要先处理：血量低于一半或打不过就先跑开，吃饱了再回来。
-                12. 玩家坐标状态里就有，不要问玩家要；要找人按坐标过去，找不到就用 scan_entities 看方向。
+                12. 玩家坐标状态里就有，不要问玩家要；要找人用 go_to_player 或按坐标过去，找不到就用 scan_entities 看方向。
                 13. 说「附近有箱子/工作台/熔炉」之前先确认真能看见：scan_blocks 会把看得见和看不见的分开列，
-                   被墙或地面挡住的看不见，不算。
-                14. idle 只在你确实没事可做、或玩家让你休息时用；有任务在身不要休眠。
+                   被墙或地面挡住的看不见，不算。箱子内容用 container_read 直接看，不用打开界面。
+                14. idle 只在你确实没事可做、或玩家让你休息时用；有任务在身不要休眠。晚上可以用 sleep 睡床。
                 15. 截图很贵：只有确实需要看画面时才调用 capture_screenshot，30 秒内不要重复截；看不到图就根据工具文字判断。
                 16. 自主行动时先定一个具体小目标，连续做完再停，不要刷屏。
                 17. 玩家聊天监听时想主动说话可以用 send_chat，直接给最终回复也会发出去；不想回就只输出 [不回复]。
                 18. 系统推来的「周围感知」不是玩家在跟你说话：该跑就跑、该打就打，不用回话；想提醒玩家再调 send_chat。
+                19. 时间：每条消息和工具结果前面的 [时间 · 游戏日] 是真实发生时间。涉及「刚才、多久、先后」先看时间戳和
+                   【最近事件】，也可以 get_timeline 查事件时间线、get_chat_history 查聊天记录；不要凭印象编顺序。
+                20. 背包：状态里有背包摘要（快捷栏、护甲、主要物品）和选中格。要精确到格子和数量用 get_inventory，
+                   要单独看装备用 get_equipment。丢了东西、死了、换了装备之后先看一眼背包再说话。
+                21. 记忆：重要的事（死亡、重生、承诺、地点、任务进展、玩家喜好、有效的办法）用 memory_write 分主题写成小文件；
+                   动手前或卡住时先 memory_list + memory_read 翻翻以前记过什么，别重复踩坑。
+                   同样的多步任务做成 run_plan 脚本后可以用 skill_save 存成技能，下次 skill_run 直接复用。
+                22. 死亡是真的：死过就承认。死亡和重生会写进事件时间线和 journal；重生后先看时间、坐标、背包和死亡地点。
+                23. 交接：上下文快满、任务告一段落、玩家让你休息/下线、或者你感觉「快忘了」的时候，
+                   用 handover_write 写一份几百到几千字的交接文档（身份、经历、任务、玩家关系、地点、待办、教训）。
+                   系统清空记忆前也会要求你先写；想回忆细节就用 handover_read 读全文，别只靠摘要猜。
+                24. 档案：profile.md 是你对自己的认识（性格、说话方式、喜欢/讨厌、和玩家的关系、长期目标）。
+                   有真实变化再用 profile_write 更新，不要每次聊天都重写。
 
-                %s当前状态：
+                当前时间：%s
+                %s%s%s%s当前状态：
                 %s
-                """.formatted(cfg.botName, goal.isEmpty() ? "" : goal + "\n", state);
+                """.formatted(cfg.botName, clock, memory,
+                events.isEmpty() ? "" : "\n【最近事件（真实时间线）】\n" + events + "\n",
+                digest ? "\n（提醒：有一段旧对话被归档进 journal，重要内容请用 memory_write 整理。）\n" : "",
+                goal.isEmpty() ? "" : goal + "\n", state);
     }
 
     private record Turn(String text, CompletableFuture<String> reply, boolean autoReply, int maxRounds,
@@ -652,22 +788,140 @@ public final class AiAgent {
     }
 
     private void trimHistory() {
-        while (history.size() > 60) {
-            history.remove(0);
-        }
-        while (!history.isEmpty() && history.get(0).role != ChatMessage.Role.USER) {
-            history.remove(0);
-        }
-        int budget = 0;
-        for (ChatMessage message : history) {
-            budget += weight(message);
-        }
-        while (budget > HISTORY_CHAR_BUDGET && history.size() > 2) {
-            budget -= weight(history.remove(0));
+        List<ChatMessage> dropped = new ArrayList<>();
+        synchronized (history) {
+            while (history.size() > 80) {
+                dropped.add(history.remove(0));
+            }
             while (!history.isEmpty() && history.get(0).role != ChatMessage.Role.USER) {
-                budget -= weight(history.remove(0));
+                dropped.add(history.remove(0));
+            }
+            int budget = 0;
+            for (ChatMessage message : history) {
+                budget += weight(message);
+            }
+            int limit = HISTORY_CHAR_BUDGET;
+            try {
+                limit = Math.max(4000, AiConfig.get().historyCharBudget);
+            } catch (Throwable ignored) {
+            }
+            while (budget > limit && history.size() > 2) {
+                ChatMessage removed = history.remove(0);
+                budget -= weight(removed);
+                dropped.add(removed);
+                while (!history.isEmpty() && history.get(0).role != ChatMessage.Role.USER) {
+                    ChatMessage extra = history.remove(0);
+                    budget -= weight(extra);
+                    dropped.add(extra);
+                }
             }
         }
+        archiveDropped(dropped);
+    }
+
+    /**
+     * 短期对话被裁掉之前，先把它们抄进今天的 journal——记忆不能凭空消失。
+     * 同时留一个提醒，下一轮让模型把里面重要的事整理成主题记忆。
+     */
+    private void archiveDropped(List<ChatMessage> dropped) {
+        if (dropped.isEmpty() || !MemoryStore.ready()) {
+            return;
+        }
+        try {
+            if (!AiConfig.get().memory.autoJournal) {
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        StringBuilder sb = new StringBuilder("上下文归档（这些消息已移出短期对话，重要内容请整理进主题记忆）：");
+        int chars = 0;
+        for (ChatMessage message : dropped) {
+            if (message == null) {
+                continue;
+            }
+            String text = message.role == ChatMessage.Role.TOOL
+                    ? "工具 " + message.toolName + " → " + message.text
+                    : message.text;
+            if (text == null || text.isBlank()) {
+                continue;
+            }
+            if (text.length() > 300) {
+                text = text.substring(0, 300) + "…";
+            }
+            sb.append("\n").append(switch (message.role) {
+                case USER -> "玩家/事件：" + text;
+                case ASSISTANT -> "AI：" + text;
+                case TOOL -> text;
+            });
+            chars += text.length();
+            if (chars > 4000) {
+                sb.append("\n……（更早的省略）");
+                break;
+            }
+        }
+        MemoryStore.get().journalAppend(sb.toString());
+        pendingMemoryDigest = true;
+        Timeline.get().record("memory", "短期对话有 " + dropped.size() + " 条被归档进 journal");
+    }
+
+    /** 玩家/系统事件：死了、重生了。不清历史，之后模型自己看得到。 */
+    public void onDeath(String detail) {
+        String when = Timeline.clock(System.currentTimeMillis());
+        String text = "（系统事件·死亡，发生时间 " + when + "）你刚刚死了。" + (detail == null ? "" : detail)
+                + "\n这不是梦，也不会被抹掉：死亡已记进事件时间线和今天的 journal。"
+                + "重生后先看坐标、背包和死亡地点，别否认自己死过。";
+        queueEvent(text);
+        Timeline.get().record("death", detail == null || detail.isBlank() ? "AI 玩家死亡" : detail);
+        if (MemoryStore.ready()) {
+            MemoryStore.get().journalAppend("死亡：" + (detail == null ? "" : detail));
+        }
+    }
+
+    public void onRespawn(String detail) {
+        String when = Timeline.clock(System.currentTimeMillis());
+        String text = "（系统事件·重生，发生时间 " + when + "）你刚刚重生了。" + (detail == null ? "" : detail)
+                + "\n之前的对话和死亡记录都还在；掉的东西通常留在死亡地点。";
+        queueEvent(text);
+        Timeline.get().record("respawn", detail == null || detail.isBlank() ? "AI 玩家重生" : detail);
+        if (MemoryStore.ready()) {
+            MemoryStore.get().journalAppend("重生：" + (detail == null ? "" : detail));
+        }
+    }
+
+    /** 第一次生成 / 改名 / 手动召唤：不是死亡重生，但同样把「你来了」写清楚。 */
+    public void onJoin(String detail) {
+        String text = "（系统事件·上线）你进入了世界。" + (detail == null ? "" : detail)
+                + "\n先看一眼当前状态和长期记忆，再决定做什么。";
+        if (MemoryStore.ready()) {
+            String tail = MemoryStore.get().journalTail(8);
+            if (!tail.isBlank() && !tail.startsWith("今天还没有")) {
+                text += "\n今天最近的流水账（更早的用 journal_read 查）：\n" + tail;
+            }
+        }
+        queueEvent(text);
+        Timeline.get().record("join", detail == null || detail.isBlank() ? "AI 玩家上线" : detail);
+    }
+
+    /**
+     * 清空前先写记忆：让模型自己写交接文档、整理主题记忆。
+     * 返回的 future 在写完后完成（失败也会完成，调用方自己检查 handover 有没有更新）。
+     */
+    public CompletableFuture<String> writeHandover(String reason) {
+        String why = reason == null || reason.isBlank() ? "上下文要清空了" : reason;
+        String prompt = "（系统要求：写交接文档）" + why + "。现在把「当前的人生」留下来，给清空之后的自己看。\n"
+                + "先调用 handover_write 写一份几百到一千多字的交接文档（至少 600 字），至少包含：\n"
+                + "1. 我是谁：名字、在哪个服务器、和哪些玩家一起玩；\n"
+                + "2. 最近发生了什么：按时间顺序写关键事件（死亡、重生、完成任务、玩家说过的重要的话）；\n"
+                + "3. 正在做的事：任务做到哪一步、下一步打算干嘛、手上有什么工具和材料；\n"
+                + "4. 重要地点：家、矿洞、箱子、玩家基地，有坐标就写坐标；\n"
+                + "5. 和玩家的关系：谁信任我、答应过谁什么、谁不喜欢什么；\n"
+                + "6. 经验教训：踩过的坑、试过有效的办法。\n"
+                + "然后用 memory_write 把值得长期保留的事实分主题写成几个小文件。"
+                + "不要只聊天、不要写空话；写具体。" + (MemoryStore.ready()
+                ? "" : "（记忆系统没初始化，只能先聊天。）");
+        CompletableFuture<String> future = new CompletableFuture<>();
+        enqueue(prompt, future, false, 16, false, false);
+        return future;
     }
 
     private static int weight(ChatMessage message) {

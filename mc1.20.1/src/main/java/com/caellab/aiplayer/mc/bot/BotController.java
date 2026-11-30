@@ -1,8 +1,11 @@
 package com.caellab.aiplayer.mc.bot;
 
 import com.caellab.aiplayer.agent.DamageLog;
+import com.caellab.aiplayer.agent.Timeline;
+import com.caellab.aiplayer.config.AiConfig;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.NonNullList;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.protocol.game.ClientboundBlockDestructionPacket;
 import net.minecraft.network.protocol.game.ClientboundTeleportEntityPacket;
@@ -13,7 +16,10 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
+import net.minecraft.world.Container;
+import net.minecraft.world.ContainerHelper;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
@@ -24,10 +30,19 @@ import net.minecraft.world.entity.NeutralMob;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Enemy;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.player.StackedContents;
 import net.minecraft.world.food.FoodProperties;
+import net.minecraft.world.inventory.CraftingContainer;
 import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.crafting.CraftingRecipe;
+import net.minecraft.world.item.crafting.Ingredient;
+import net.minecraft.world.item.crafting.RecipeType;
+import net.minecraft.world.item.crafting.ShapedRecipe;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 
 import java.time.LocalDateTime;
@@ -129,6 +144,10 @@ public final class BotController {
         return bot;
     }
 
+    public String dimensionId() {
+        return bot.serverLevel().dimension().location().toString();
+    }
+
     public void tick() {
         if (closed) {
             return;
@@ -198,6 +217,9 @@ public final class BotController {
         String cause = damageCause(source);
         String attacker = attackerText(source);
         damageLog.record(tickCount, amount, cause, attacker, healthAfter);
+        Timeline.get().record("damage", "受伤：" + cause + " -" + fmt(amount)
+                + "（" + fmt(healthAfter + amount) + "→" + fmt(healthAfter) + "）"
+                + (attacker.isEmpty() ? "" : " " + attacker));
         if (tickCount - lastDamageAlertTick >= 100) {
             lastDamageAlertTick = tickCount;
             StringBuilder text = new StringBuilder("你刚被").append(cause).append("打掉 ").append(fmt(amount))
@@ -294,7 +316,7 @@ public final class BotController {
         return sb.toString();
     }
 
-    private static String damageCause(DamageSource source) {
+    public static String damageCause(DamageSource source) {
         return switch (source.getMsgId()) {
             case "mob" -> "生物攻击";
             case "player" -> "玩家攻击";
@@ -722,6 +744,14 @@ public final class BotController {
             case "eat" -> eat();
             case "slot" -> done(selectSlot(intOr(parts, 1, 0)));
             case "stop" -> done(stop());
+            case "goto" -> goToBlock(number(parts, 1), number(parts, 2), number(parts, 3));
+            case "jump" -> done(jump());
+            case "pillar" -> pillarUp(intOr(parts, 1, 1));
+            case "dig" -> digDown(intOr(parts, 1, 1));
+            case "craft" -> done(craft(word(parts, 1), intOr(parts, 2, 1)));
+            case "sleep" -> done(sleep());
+            case "flee" -> flee();
+            case "use" -> done(useBlock(number(parts, 1), number(parts, 2), number(parts, 3)));
             default -> failed("看不懂这条指令：" + line);
         };
     }
@@ -1151,7 +1181,7 @@ public final class BotController {
         if (!(stack.getItem() instanceof BlockItem blockItem)) {
             return "这个物品不是方块";
         }
-        level.setBlockAndUpdate(pos, blockItem.getBlock().defaultBlockState());
+        level.setBlock(pos, blockItem.getBlock().defaultBlockState(), 3, 512);
         stack.shrink(1);
         return "已放置 " + BuiltInRegistries.BLOCK.getKey(blockItem.getBlock()) + " @ ("
                 + x + ", " + y + ", " + z + ")，背包剩余 " + stack.getCount();
@@ -1215,6 +1245,7 @@ public final class BotController {
         }
         server.getPlayerList().broadcastSystemMessage(
                 net.minecraft.network.chat.Component.literal("<" + bot.getName().getString() + "> " + text), false);
+        Timeline.get().record("chat", bot.getName().getString() + "：" + text);
         return "已发送";
     }
 
@@ -1356,10 +1387,7 @@ public final class BotController {
         Inventory inventory = bot.getInventory();
         for (int i = 0; i < inventory.getContainerSize(); i++) {
             ItemStack stack = inventory.getItem(i);
-            if (stack.isEmpty() || !stack.isEdible()) {
-                continue;
-            }
-            if (stack.getItem().getFoodProperties() == null) {
+            if (stack.isEmpty() || stack.getItem().getFoodProperties() == null) {
                 continue;
             }
             eatStack = stack;
@@ -1375,7 +1403,7 @@ public final class BotController {
         if (eatFuture == null) {
             return;
         }
-        if (eatStack.isEmpty() || !eatStack.isEdible()) {
+        if (eatStack.isEmpty() || eatStack.getItem().getFoodProperties() == null) {
             finishEat("手上的食物没了，吃不成");
             return;
         }
@@ -1554,6 +1582,993 @@ public final class BotController {
     }
 
     // ------------------------------------------------------------------
+    // 查询 / 交互：方块、玩家、容器、合成、生存动作
+    // ------------------------------------------------------------------
+
+    public String blockInfo(int x, int y, int z) {
+        if (closed) {
+            return "AI 玩家已移除";
+        }
+        ServerLevel level = bot.serverLevel();
+        BlockPos pos = new BlockPos(x, y, z);
+        BlockState state = level.getBlockState(pos);
+        String id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
+        StringBuilder sb = new StringBuilder(id).append(" @ (").append(x).append(", ")
+                .append(y).append(", ").append(z).append(")");
+        if (state.isAir()) {
+            sb.append("，是空气");
+        } else {
+            sb.append("，硬度 ").append(fmt(state.getDestroySpeed(level, pos)));
+            if (!state.getFluidState().isEmpty()) {
+                sb.append("，有流体");
+            }
+            if (level.getBlockEntity(pos) instanceof Container container) {
+                sb.append("，是个容器（").append(container.getContainerSize()).append(" 格）");
+            }
+        }
+        sb.append("，距你 ").append(fmt(Math.sqrt(pos.distSqr(bot.blockPosition())))).append(" 格，")
+                .append(hasLineOfSight(bot.getEyePosition(), pos) ? "视线能到" : "被挡住看不见");
+        return sb.toString();
+    }
+
+    public String listPlayers() {
+        StringBuilder sb = new StringBuilder("在线玩家：");
+        boolean any = false;
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            if (player == bot) {
+                continue;
+            }
+            any = true;
+            sb.append("\n- ").append(player.getName().getString())
+                    .append(" @ (").append(player.getBlockX()).append(", ").append(player.getBlockY())
+                    .append(", ").append(player.getBlockZ()).append(") · ")
+                    .append(player.level().dimension().location().getPath())
+                    .append("，生命 ").append(fmt(player.getHealth())).append("/")
+                    .append(fmt(player.getMaxHealth()));
+            if (player.level() == bot.serverLevel()) {
+                sb.append("，距你 ").append(fmt(Math.sqrt(player.distanceToSqr(bot)))).append(" 格");
+            } else {
+                sb.append("，不在同一维度");
+            }
+        }
+        return any ? sb.toString() : "服务器里只有你一个";
+    }
+
+    /** 走到玩家旁边；远了就一段一段走，每次重新读玩家位置。 */
+    public CompletableFuture<String> goToPlayer(String name) {
+        if (closed) {
+            return failed("AI 玩家已移除");
+        }
+        ServerPlayer target = findPlayer(name);
+        if (target == null) {
+            return failed("没找到玩家「" + name + "」。在线：" + playerNames());
+        }
+        return goToPlayerStep(target, 0);
+    }
+
+    private CompletableFuture<String> goToPlayerStep(ServerPlayer target, int hops) {
+        if (closed) {
+            return failed("AI 玩家已移除");
+        }
+        if (target.isRemoved() || server.getPlayerList().getPlayer(target.getUUID()) == null) {
+            return failed("玩家下线了");
+        }
+        if (target.level() != bot.serverLevel()) {
+            return failed("玩家在 " + target.level().dimension().location().getPath()
+                    + "，和你不在同一个维度，走不过去");
+        }
+        if (hops > 24) {
+            return failed("走了 24 段还没到，玩家可能一直在跑；先别追了");
+        }
+        double distance = Math.sqrt(bot.distanceToSqr(target));
+        if (distance <= 3.5) {
+            return CompletableFuture.completedFuture("已经到 " + target.getName().getString()
+                    + " 旁边了（距 " + fmt(distance) + " 格）");
+        }
+        BlockPos goal = target.blockPosition();
+        if (distance <= 44) {
+            return moveTo(goal.getX(), goal.getY(), goal.getZ()).thenCompose(message ->
+                    CompletableFuture.completedFuture(message + "（距玩家 " + fmt(Math.sqrt(bot.distanceToSqr(target))) + " 格）"));
+        }
+        BlockPos hop = hopToward(goal, 40);
+        if (hop == null) {
+            return failed("找不到朝玩家方向的落脚点；先 scan_blocks 看看周围，或者让玩家往你这边走");
+        }
+        return moveTo(hop.getX(), hop.getY(), hop.getZ()).thenCompose(message -> {
+            if (closed) {
+                return failed("AI 玩家已移除");
+            }
+            return goToPlayerStep(target, hops + 1);
+        });
+    }
+
+    /** 按坐标走；超过一次寻路距离就分几段。 */
+    public CompletableFuture<String> goToBlock(int x, int y, int z) {
+        return goToBlockStep(new BlockPos(x, y, z), 0);
+    }
+
+    private CompletableFuture<String> goToBlockStep(BlockPos goal, int hops) {
+        if (closed) {
+            return failed("AI 玩家已移除");
+        }
+        if (hops > 24) {
+            return failed("走了 24 段还没到，先停一下");
+        }
+        double distance = Math.sqrt(bot.blockPosition().distSqr(goal));
+        if (distance <= 44) {
+            return moveTo(goal.getX(), goal.getY(), goal.getZ());
+        }
+        BlockPos hop = hopToward(goal, 40);
+        if (hop == null) {
+            return failed("找不到朝目标方向的落脚点，先 scan_blocks 看看");
+        }
+        return moveTo(hop.getX(), hop.getY(), hop.getZ()).thenCompose(message ->
+                goToBlockStep(goal, hops + 1));
+    }
+
+    /** 往目标方向找一个能站的落脚点，最多 maxDistance 格。 */
+    private BlockPos hopToward(BlockPos goal, int maxDistance) {
+        BlockPos origin = bot.blockPosition();
+        double dx = goal.getX() - origin.getX();
+        double dz = goal.getZ() - origin.getZ();
+        double length = Math.sqrt(dx * dx + dz * dz);
+        if (length < 1.0E-3) {
+            return origin;
+        }
+        for (double distance = Math.min(maxDistance, length); distance >= 6; distance -= 3) {
+            int x = origin.getX() + (int) Math.round(dx / length * distance);
+            int z = origin.getZ() + (int) Math.round(dz / length * distance);
+            for (int dy = 0; dy <= 8; dy++) {
+                for (int sign = 1; sign >= -1; sign -= 2) {
+                    if (dy == 0 && sign < 0) {
+                        continue;
+                    }
+                    BlockPos candidate = new BlockPos(x, origin.getY() + dy * sign, z);
+                    if (isWalkable(candidate) && findPath(origin, candidate) != null) {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private ServerPlayer findPlayer(String name) {
+        if (name == null || name.isBlank()) {
+            return null;
+        }
+        String wanted = name.trim();
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            if (player != bot && player.getName().getString().equalsIgnoreCase(wanted)) {
+                return player;
+            }
+        }
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            if (player != bot && player.getName().getString().toLowerCase(Locale.ROOT)
+                    .contains(wanted.toLowerCase(Locale.ROOT))) {
+                return player;
+            }
+        }
+        return null;
+    }
+
+    private String playerNames() {
+        List<String> names = new ArrayList<>();
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            if (player != bot) {
+                names.add(player.getName().getString());
+            }
+        }
+        return names.isEmpty() ? "无" : String.join("、", names);
+    }
+
+    public String lookAtPlayer(String name) {
+        ServerPlayer target = findPlayer(name);
+        if (target == null) {
+            return "没找到玩家「" + name + "」。在线：" + playerNames();
+        }
+        if (target.level() != bot.serverLevel()) {
+            return "玩家在另一个维度，看不见";
+        }
+        face(target.getX(), target.getEyeY(), target.getZ());
+        broadcastPosition();
+        return "已看向 " + target.getName().getString();
+    }
+
+    public String countItem(String item) {
+        if (item == null || item.isBlank()) {
+            return "要给一个物品 id";
+        }
+        String id = normalize(item);
+        int total = 0;
+        int stacks = 0;
+        Inventory inventory = bot.getInventory();
+        for (int i = 0; i < 36; i++) {
+            ItemStack stack = inventory.getItem(i);
+            if (!stack.isEmpty() && BuiltInRegistries.ITEM.getKey(stack.getItem()).toString().equals(id)) {
+                total += stack.getCount();
+                stacks++;
+            }
+        }
+        return "背包里有 " + total + " 个 " + id + "（" + stacks + " 组）。手持："
+                + itemId(bot.getMainHandItem());
+    }
+
+    /** 背包摘要：快捷栏/护甲之外，合并同类物品，最多列 12 种。 */
+    public String inventorySummary() {
+        Inventory inventory = bot.getInventory();
+        int used = 0;
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        for (int i = 0; i < 36; i++) {
+            ItemStack stack = inventory.getItem(i);
+            if (stack.isEmpty()) {
+                continue;
+            }
+            used++;
+            counts.merge(BuiltInRegistries.ITEM.getKey(stack.getItem()).toString().replace("minecraft:", ""),
+                    stack.getCount(), Integer::sum);
+        }
+        StringBuilder sb = new StringBuilder("背包 ").append(used).append("/36：");
+        if (counts.isEmpty()) {
+            sb.append("空");
+        } else {
+            int shown = 0;
+            for (Map.Entry<String, Integer> entry : counts.entrySet()) {
+                if (shown > 0) {
+                    sb.append("、");
+                }
+                sb.append(entry.getKey());
+                if (entry.getValue() > 1) {
+                    sb.append("x").append(entry.getValue());
+                }
+                if (++shown >= 12) {
+                    sb.append("……");
+                    break;
+                }
+            }
+        }
+        sb.append("；选中第 ").append(inventory.selected).append(" 格（")
+                .append(itemId(inventory.getItem(inventory.selected))).append("）");
+        return sb.toString();
+    }
+
+    public String equipment() {
+        StringBuilder sb = new StringBuilder("装备：头 ").append(itemId(bot.getItemBySlot(EquipmentSlot.HEAD)))
+                .append("，胸 ").append(itemId(bot.getItemBySlot(EquipmentSlot.CHEST)))
+                .append("，腿 ").append(itemId(bot.getItemBySlot(EquipmentSlot.LEGS)))
+                .append("，脚 ").append(itemId(bot.getItemBySlot(EquipmentSlot.FEET)))
+                .append("，副手 ").append(itemId(bot.getItemBySlot(EquipmentSlot.OFFHAND)))
+                .append("，主手 ").append(itemId(bot.getMainHandItem()));
+        return sb.toString();
+    }
+
+    /** 自动把背包里最好的护甲换上（按材质分级，附魔不比较）。 */
+    public String equipBestArmor() {
+        String[][] slots = {{"head", "_helmet"}, {"chest", "_chestplate"}, {"legs", "_leggings"}, {"feet", "_boots"}};
+        StringBuilder log = new StringBuilder();
+        Inventory inventory = bot.getInventory();
+        for (String[] pair : slots) {
+            String bestId = null;
+            int bestTier = -1;
+            for (int i = 0; i < 36; i++) {
+                ItemStack stack = inventory.getItem(i);
+                if (stack.isEmpty()) {
+                    continue;
+                }
+                String id = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
+                if (!id.endsWith(pair[1])) {
+                    continue;
+                }
+                int tier = armorTier(id);
+                if (tier > bestTier) {
+                    bestTier = tier;
+                    bestId = id;
+                }
+            }
+            if (bestId != null) {
+                String result = equip(bestId, pair[0]);
+                log.append(log.isEmpty() ? "" : "；").append(result);
+            }
+        }
+        return log.isEmpty() ? "背包里没有能换的护甲" : log.toString();
+    }
+
+    private static int armorTier(String id) {
+        if (id.contains("netherite")) return 7;
+        if (id.contains("diamond")) return 6;
+        if (id.contains("iron")) return 5;
+        if (id.contains("chainmail")) return 4;
+        if (id.contains("turtle")) return 4;
+        if (id.contains("golden")) return 3;
+        if (id.contains("leather")) return 2;
+        return 1;
+    }
+
+    /** 从最近的敌对生物身边跑开。 */
+    public CompletableFuture<String> flee() {
+        if (closed) {
+            return failed("AI 玩家已移除");
+        }
+        ServerLevel level = bot.serverLevel();
+        List<LivingEntity> threats = level.getEntitiesOfClass(LivingEntity.class,
+                bot.getBoundingBox().inflate(16),
+                entity -> entity != bot && entity.isAlive() && entity instanceof Enemy
+                        && entity.distanceToSqr(bot) <= 16 * 16);
+        if (threats.isEmpty()) {
+            return CompletableFuture.completedFuture("附近没有敌对生物，不用跑");
+        }
+        threats.sort(Comparator.comparingDouble(entity -> entity.distanceToSqr(bot)));
+        LivingEntity threat = threats.get(0);
+        Vec3 away = bot.position().subtract(threat.position());
+        double length = Math.sqrt(away.x * away.x + away.z * away.z);
+        if (length < 1.0E-3) {
+            away = new Vec3(1, 0, 0);
+            length = 1;
+        }
+        BlockPos origin = bot.blockPosition();
+        for (double distance = 18; distance >= 8; distance -= 2) {
+            int x = origin.getX() + (int) Math.round(away.x / length * distance);
+            int z = origin.getZ() + (int) Math.round(away.z / length * distance);
+            for (int dy = 0; dy <= 6; dy++) {
+                for (int sign = 1; sign >= -1; sign -= 2) {
+                    if (dy == 0 && sign < 0) {
+                        continue;
+                    }
+                    BlockPos candidate = new BlockPos(x, origin.getY() + dy * sign, z);
+                    if (isWalkable(candidate) && findPath(origin, candidate) != null) {
+                        return moveTo(candidate.getX(), candidate.getY(), candidate.getZ())
+                                .thenApply(message -> message + "（躲开 " + threat.getName().getString() + "）");
+                    }
+                }
+            }
+        }
+        return failed("周围没有能跑的方向；先 pillar_up 垫高或者打回去");
+    }
+
+    public String jump() {
+        if (closed) {
+            return "AI 玩家已移除";
+        }
+        if (!bot.onGround()) {
+            return "现在在空中，跳不了";
+        }
+        bot.jumpFromGround();
+        return "跳了一下";
+    }
+
+    /** 垫柱子：跳起来把方块放到脚底下，一格一格往上。 */
+    public CompletableFuture<String> pillarUp(int count) {
+        if (closed) {
+            return failed("AI 玩家已移除");
+        }
+        ItemStack hand = bot.getMainHandItem();
+        if (!(hand.getItem() instanceof BlockItem)) {
+            return failed("主手要拿方块（先用 select_slot 切到方块那格）");
+        }
+        int want = Math.max(1, Math.min(16, count));
+        CompletableFuture<String> future = new CompletableFuture<>();
+        pillarStep(future, want, 0);
+        return future;
+    }
+
+    private void pillarStep(CompletableFuture<String> future, int remaining, int placed) {
+        if (future.isDone()) {
+            return;
+        }
+        if (closed) {
+            future.complete("AI 玩家已移除，垫了 " + placed + " 格");
+            return;
+        }
+        if (remaining <= 0) {
+            future.complete("垫高了 " + placed + " 格");
+            return;
+        }
+        if (!bot.onGround()) {
+            delay(3).whenComplete((ignored, error) -> pillarStep(future, remaining, placed));
+            return;
+        }
+        if (!(bot.getMainHandItem().getItem() instanceof BlockItem)) {
+            future.complete("方块用完了，垫了 " + placed + " 格");
+            return;
+        }
+        bot.jumpFromGround();
+        delay(5).whenComplete((ignored, error) -> {
+            if (future.isDone()) {
+                return;
+            }
+            BlockPos under = bot.blockPosition().below();
+            String result = place(under.getX(), under.getY(), under.getZ(), null);
+            if (result.startsWith("已放置")) {
+                delay(4).whenComplete((v, e) -> pillarStep(future, remaining - 1, placed + 1));
+            } else {
+                future.complete("垫高失败（第 " + (placed + 1) + " 格）：" + result);
+            }
+        });
+    }
+
+    /** 往下挖一条竖井，一次最多 8 格；脚下是岩浆会停下。 */
+    public CompletableFuture<String> digDown(int blocks) {
+        if (closed) {
+            return failed("AI 玩家已移除");
+        }
+        CompletableFuture<String> future = new CompletableFuture<>();
+        digStep(future, Math.max(1, Math.min(8, blocks)), 0);
+        return future;
+    }
+
+    private void digStep(CompletableFuture<String> future, int remaining, int done) {
+        if (future.isDone()) {
+            return;
+        }
+        if (closed) {
+            future.complete("AI 玩家已移除，挖了 " + done + " 格");
+            return;
+        }
+        if (remaining <= 0) {
+            future.complete("往下挖了 " + done + " 格");
+            return;
+        }
+        BlockPos below = bot.blockPosition().below();
+        ServerLevel level = bot.serverLevel();
+        if (level.getFluidState(below).is(FluidTags.LAVA)) {
+            future.complete("脚下是岩浆，停了（挖了 " + done + " 格）");
+            return;
+        }
+        if (level.getBlockState(below).isAir()) {
+            delay(10).whenComplete((ignored, error) -> digStep(future, remaining - 1, done));
+            return;
+        }
+        mine(below).whenComplete((message, error) -> {
+            if (error != null) {
+                future.complete("挖到第 " + (done + 1) + " 格失败：" + rootMessage(error));
+                return;
+            }
+            delay(12).whenComplete((ignored, delayError) -> digStep(future, remaining - 1, done + 1));
+        });
+    }
+
+    /** 右键一个方块（开门、按钮、拉杆、工作台等）。 */
+    public String useBlock(int x, int y, int z) {
+        if (closed) {
+            return "AI 玩家已移除";
+        }
+        BlockPos pos = new BlockPos(x, y, z);
+        if (bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(pos)) > 5.0 * 5.0) {
+            return "离太远了，先走到方块旁边";
+        }
+        BlockState state = bot.serverLevel().getBlockState(pos);
+        if (state.isAir()) {
+            return "那里是空气";
+        }
+        String id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
+        BlockHitResult hit = new BlockHitResult(Vec3.atCenterOf(pos), Direction.UP, pos, false);
+        InteractionResult result = bot.gameMode.useItemOn(bot, bot.serverLevel(), bot.getMainHandItem(),
+                InteractionHand.MAIN_HAND, hit);
+        broadcastPosition();
+        return "右键了 " + id + "，结果 " + result;
+    }
+
+    // ------------------------------------------------------------------
+    // 容器：不用打开界面也能看/拿/放
+    // ------------------------------------------------------------------
+
+    private Container containerAt(int x, int y, int z) {
+        BlockPos pos = new BlockPos(x, y, z);
+        if (bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(pos)) > 5.0 * 5.0) {
+            return null;
+        }
+        if (!hasLineOfSight(bot.getEyePosition(), pos)) {
+            return null;
+        }
+        return bot.serverLevel().getBlockEntity(pos) instanceof Container container ? container : null;
+    }
+
+    public String containerRead(int x, int y, int z) {
+        if (closed) {
+            return "AI 玩家已移除";
+        }
+        Container container = containerAt(x, y, z);
+        if (container == null) {
+            return "(" + x + ", " + y + ", " + z + ") 不是伸手够得着的容器（箱子/木桶/熔炉/漏斗等），或者被挡住了";
+        }
+        StringBuilder sb = new StringBuilder("容器 (").append(x).append(", ").append(y).append(", ")
+                .append(z).append(") 共 ").append(container.getContainerSize()).append(" 格：");
+        boolean any = false;
+        for (int i = 0; i < container.getContainerSize(); i++) {
+            ItemStack stack = container.getItem(i);
+            if (stack.isEmpty()) {
+                continue;
+            }
+            any = true;
+            sb.append("\n- [").append(i).append("] ").append(BuiltInRegistries.ITEM.getKey(stack.getItem()))
+                    .append(" x").append(stack.getCount());
+        }
+        if (!any) {
+            sb.append("\n（空的）");
+        }
+        return sb.toString();
+    }
+
+    public String containerTake(int x, int y, int z, String item, int count) {
+        if (closed) {
+            return "AI 玩家已移除";
+        }
+        Container container = containerAt(x, y, z);
+        if (container == null) {
+            return "够不着那个容器，或者被挡住了";
+        }
+        if (item == null || item.isBlank()) {
+            return "要给一个物品 id";
+        }
+        String id = normalize(item);
+        int remaining = count <= 0 ? 64 : Math.max(1, Math.min(256, count));
+        int taken = 0;
+        for (int i = 0; i < container.getContainerSize() && remaining > 0; i++) {
+            ItemStack stack = container.getItem(i);
+            if (stack.isEmpty() || !BuiltInRegistries.ITEM.getKey(stack.getItem()).toString().equals(id)) {
+                continue;
+            }
+            int amount = Math.min(remaining, stack.getCount());
+            ItemStack removed = container.removeItem(i, amount);
+            int moved = removed.getCount();
+            if (!bot.getInventory().add(removed) && !removed.isEmpty()) {
+                dropStack(removed);
+            }
+            taken += moved;
+            remaining -= moved;
+        }
+        container.setChanged();
+        if (taken == 0) {
+            return "容器里没有 " + id + "。先 container_read 看看里面有什么";
+        }
+        return "从容器取出 " + taken + " 个 " + id + "（背包现在 " + countInInventory(id) + " 个）";
+    }
+
+    public String containerPut(int x, int y, int z, String item, int count) {
+        if (closed) {
+            return "AI 玩家已移除";
+        }
+        Container container = containerAt(x, y, z);
+        if (container == null) {
+            return "够不着那个容器，或者被挡住了";
+        }
+        ItemStack source = findItem(item);
+        if (source.isEmpty()) {
+            return item == null || item.isBlank() ? "主手没有东西" : "背包里没有 " + item;
+        }
+        int remaining = count <= 0 ? source.getCount() : Math.min(count, source.getCount());
+        int moved = 0;
+        // 先并进已有的同类堆
+        for (int i = 0; i < container.getContainerSize() && remaining > 0; i++) {
+            ItemStack stack = container.getItem(i);
+            if (stack.isEmpty() || stack.getItem() != source.getItem()) {
+                continue;
+            }
+            int max = Math.min(container.getMaxStackSize(), stack.getMaxStackSize());
+            int amount = Math.min(remaining, max - stack.getCount());
+            if (amount <= 0) {
+                continue;
+            }
+            stack.grow(amount);
+            container.setItem(i, stack);
+            remaining -= amount;
+            moved += amount;
+        }
+        // 再找空格
+        for (int i = 0; i < container.getContainerSize() && remaining > 0; i++) {
+            ItemStack stack = container.getItem(i);
+            if (!stack.isEmpty()) {
+                continue;
+            }
+            int amount = Math.min(remaining, source.getMaxStackSize());
+            ItemStack copy = source.copy();
+            copy.setCount(amount);
+            container.setItem(i, copy);
+            remaining -= amount;
+            moved += amount;
+        }
+        source.shrink(moved);
+        container.setChanged();
+        if (moved == 0) {
+            return "容器满了，一点都没放进去";
+        }
+        return "放进容器 " + moved + " 个" + (item == null || item.isBlank() ? "手上的物品" : item)
+                + (remaining > 0 ? "（只放了一部分）" : "");
+    }
+
+    private int countInInventory(String id) {
+        int total = 0;
+        Inventory inventory = bot.getInventory();
+        for (int i = 0; i < 36; i++) {
+            ItemStack stack = inventory.getItem(i);
+            if (!stack.isEmpty() && BuiltInRegistries.ITEM.getKey(stack.getItem()).toString().equals(id)) {
+                total += stack.getCount();
+            }
+        }
+        return total;
+    }
+
+    // ------------------------------------------------------------------
+    // 合成（需要附近有工作台）
+    // ------------------------------------------------------------------
+
+    public String craft(String item, int count) {
+        if (closed) {
+            return "AI 玩家已移除";
+        }
+        if (item == null || item.isBlank()) {
+            return "要给一个物品 id";
+        }
+        String id = normalize(item);
+        Item target = BuiltInRegistries.ITEM.getOptional(new ResourceLocation(id)).orElse(null);
+        if (target == null) {
+            return "没有这个物品：" + item;
+        }
+        boolean hasTable = findVisibleBlock("minecraft:crafting_table", 5) != null;
+        int want = Math.max(1, Math.min(64, count));
+        int made = 0;
+        int rounds = 0;
+        String failure = "";
+        while (want > 0 && rounds++ < 64) {
+            CraftOutcome outcome = craftOnce(target, hasTable);
+            if (outcome == null || !outcome.ok) {
+                failure = outcome == null ? "" : outcome.message;
+                break;
+            }
+            made += outcome.output.getCount();
+            want -= outcome.output.getCount();
+        }
+        if (made == 0) {
+            String hint = hasTable ? "" : "（2x2 的小配方不用工作台；3x3 配方需要附近有看得见的工作台）";
+            return "合成失败：" + (failure.isBlank() ? "材料不够，或者这个物品不能用工作台合成" : failure) + hint;
+        }
+        return "合成了 " + made + " 个 " + id + "（背包现在 " + countInInventory(id) + " 个）";
+    }
+
+    private CraftOutcome craftOnce(Item target, boolean hasTable) {
+        Inventory inventory = bot.getInventory();
+        String fallback = "";
+        for (CraftingRecipe recipe : server.getRecipeManager().getAllRecipesFor(RecipeType.CRAFTING)) {
+            if (recipe.isSpecial()) {
+                continue;
+            }
+            NonNullList<Ingredient> ingredients = recipe.getIngredients();
+            List<Ingredient> list = new ArrayList<>(ingredients);
+            if (!hasTable) {
+                // 2x2 手工配方：木板、木棍、工作台、火把等
+                if (!recipe.canCraftInDimensions(2, 2)) {
+                    continue;
+                }
+                List<Ingredient> small = new ArrayList<>();
+                for (Ingredient ingredient : list) {
+                    if (ingredient != null && !ingredient.isEmpty()) {
+                        small.add(ingredient);
+                    }
+                }
+                if (!small.isEmpty() && small.size() <= 4) {
+                    CraftOutcome outcome = trySmall(inventory, recipe, small, target);
+                    if (outcome.ok) {
+                        return outcome;
+                    }
+                    if (!outcome.message.isBlank()) {
+                        fallback = outcome.message;
+                    }
+                }
+                continue;
+            }
+            if (!recipe.canCraftInDimensions(3, 3)) {
+                continue;
+            }
+            List<Integer> mapping = new ArrayList<>(9);
+            for (int i = 0; i < 9; i++) {
+                mapping.add(-1);
+            }
+            if (recipe instanceof ShapedRecipe shaped) {
+                int width = Math.max(1, shaped.getWidth());
+                for (int i = 0; i < list.size() && i < 9; i++) {
+                    int slot = (i / width) * 3 + (i % width);
+                    if (slot < 9) {
+                        mapping.set(slot, i);
+                    }
+                }
+            } else {
+                for (int i = 0; i < list.size() && i < 9; i++) {
+                    mapping.set(i, i);
+                }
+            }
+            CraftOutcome outcome = tryCraft(inventory, recipe, list, mapping, target);
+            if (outcome.ok) {
+                return outcome;
+            }
+            if (!outcome.message.isBlank()) {
+                fallback = outcome.message;
+            }
+        }
+        return new CraftOutcome(false, ItemStack.EMPTY, fallback);
+    }
+
+    private CraftOutcome tryCraft(Inventory inventory, CraftingRecipe recipe, List<Ingredient> ingredients,
+                                  List<Integer> mapping, Item target) {
+        int[] used = new int[36];
+        List<ItemStack> gridItems = new ArrayList<>(9);
+        for (int i = 0; i < 9; i++) {
+            gridItems.add(ItemStack.EMPTY);
+        }
+        int placed = 0;
+        for (int slot = 0; slot < 9; slot++) {
+            int index = mapping.get(slot);
+            if (index < 0 || index >= ingredients.size()) {
+                continue;
+            }
+            Ingredient ingredient = ingredients.get(index);
+            if (ingredient == null || ingredient.isEmpty()) {
+                continue;
+            }
+            int source = -1;
+            for (int i = 0; i < 36; i++) {
+                ItemStack stack = inventory.getItem(i);
+                if (stack.isEmpty() || used[i] >= stack.getCount()) {
+                    continue;
+                }
+                if (ingredient.test(stack)) {
+                    source = i;
+                    break;
+                }
+            }
+            if (source < 0) {
+                return new CraftOutcome(false, ItemStack.EMPTY, "材料不够：" + ingredientName(ingredient));
+            }
+            used[source]++;
+            ItemStack one = inventory.getItem(source).copy();
+            one.setCount(1);
+            gridItems.set(slot, one);
+            placed++;
+        }
+        if (placed == 0) {
+            return new CraftOutcome(false, ItemStack.EMPTY, "");
+        }
+        Grid grid = new Grid(gridItems, 3, 3);
+        if (!recipe.matches(grid, bot.serverLevel())) {
+            return new CraftOutcome(false, ItemStack.EMPTY, "");
+        }
+        ItemStack output = recipe.assemble(grid, server.registryAccess());
+        if (output.isEmpty() || output.getItem() != target) {
+            return new CraftOutcome(false, ItemStack.EMPTY, "");
+        }
+        for (int i = 0; i < used.length; i++) {
+            if (used[i] > 0) {
+                inventory.getItem(i).shrink(used[i]);
+            }
+        }
+        for (ItemStack remainder : recipe.getRemainingItems(grid)) {
+            if (!remainder.isEmpty()) {
+                give(remainder);
+            }
+        }
+        return new CraftOutcome(true, output, "");
+    }
+
+    /** 2x2 手工合成：不知道配方形状就枚举材料在 4 格里的摆放，总能撞对。 */
+    private CraftOutcome trySmall(Inventory inventory, CraftingRecipe recipe, List<Ingredient> ingredients,
+                                 Item target) {
+        int[] used = new int[36];
+        List<ItemStack> gridItems = new ArrayList<>(4);
+        for (int i = 0; i < 4; i++) {
+            gridItems.add(ItemStack.EMPTY);
+        }
+        return placeSmall(inventory, recipe, ingredients, target, used, gridItems, 0, new boolean[4]);
+    }
+
+    private CraftOutcome placeSmall(Inventory inventory, CraftingRecipe recipe, List<Ingredient> ingredients,
+                                    Item target, int[] used, List<ItemStack> gridItems, int depth,
+                                    boolean[] taken) {
+        if (depth >= ingredients.size()) {
+            Grid grid = new Grid(gridItems, 2, 2);
+            if (!recipe.matches(grid, bot.serverLevel())) {
+                return new CraftOutcome(false, ItemStack.EMPTY, "");
+            }
+            ItemStack output = recipe.assemble(grid, server.registryAccess());
+            if (output.isEmpty() || output.getItem() != target) {
+                return new CraftOutcome(false, ItemStack.EMPTY, "");
+            }
+            for (int i = 0; i < used.length; i++) {
+                if (used[i] > 0) {
+                    inventory.getItem(i).shrink(used[i]);
+                }
+            }
+            for (ItemStack remainder : recipe.getRemainingItems(grid)) {
+                if (!remainder.isEmpty()) {
+                    give(remainder);
+                }
+            }
+            return new CraftOutcome(true, output, "");
+        }
+        Ingredient ingredient = ingredients.get(depth);
+        int source = -1;
+        for (int i = 0; i < 36; i++) {
+            ItemStack stack = inventory.getItem(i);
+            if (stack.isEmpty() || used[i] >= stack.getCount()) {
+                continue;
+            }
+            if (ingredient.test(stack)) {
+                source = i;
+                break;
+            }
+        }
+        if (source < 0) {
+            return new CraftOutcome(false, ItemStack.EMPTY, "材料不够：" + ingredientName(ingredient));
+        }
+        for (int pos = 0; pos < 4; pos++) {
+            if (taken[pos]) {
+                continue;
+            }
+            used[source]++;
+            taken[pos] = true;
+            ItemStack one = inventory.getItem(source).copy();
+            one.setCount(1);
+            gridItems.set(pos, one);
+            CraftOutcome result = placeSmall(inventory, recipe, ingredients, target, used, gridItems,
+                    depth + 1, taken);
+            if (result.ok) {
+                return result;
+            }
+            gridItems.set(pos, ItemStack.EMPTY);
+            taken[pos] = false;
+            used[source]--;
+        }
+        return new CraftOutcome(false, ItemStack.EMPTY, "");
+    }
+
+    private static String ingredientName(Ingredient ingredient) {
+        ItemStack[] items = ingredient.getItems();
+        return items.length == 0 ? "某种材料"
+                : BuiltInRegistries.ITEM.getKey(items[0].getItem()).toString();
+    }
+
+    /** 1.20.1 的合成需要一个 CraftingContainer；这里做个只有 2x2 / 3x3 格子的轻量实现。 */
+    private static final class Grid implements CraftingContainer {
+        private final List<ItemStack> items;
+        private final int width;
+        private final int height;
+
+        private Grid(List<ItemStack> items, int width, int height) {
+            this.items = items;
+            this.width = width;
+            this.height = height;
+        }
+
+        @Override
+        public int getWidth() {
+            return width;
+        }
+
+        @Override
+        public int getHeight() {
+            return height;
+        }
+
+        @Override
+        public List<ItemStack> getItems() {
+            return items;
+        }
+
+        @Override
+        public int getContainerSize() {
+            return items.size();
+        }
+
+        @Override
+        public boolean isEmpty() {
+            for (ItemStack stack : items) {
+                if (!stack.isEmpty()) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        @Override
+        public ItemStack getItem(int slot) {
+            return items.get(slot);
+        }
+
+        @Override
+        public ItemStack removeItem(int slot, int amount) {
+            return ContainerHelper.removeItem(items, slot, amount);
+        }
+
+        @Override
+        public ItemStack removeItemNoUpdate(int slot) {
+            ItemStack stack = items.get(slot);
+            items.set(slot, ItemStack.EMPTY);
+            return stack;
+        }
+
+        @Override
+        public void setItem(int slot, ItemStack stack) {
+            items.set(slot, stack);
+        }
+
+        @Override
+        public void setChanged() {
+        }
+
+        @Override
+        public boolean stillValid(Player player) {
+            return true;
+        }
+
+        @Override
+        public void clearContent() {
+            for (int i = 0; i < items.size(); i++) {
+                items.set(i, ItemStack.EMPTY);
+            }
+        }
+
+        @Override
+        public void fillStackedContents(StackedContents contents) {
+            for (ItemStack stack : items) {
+                if (!stack.isEmpty()) {
+                    contents.accountStack(stack);
+                }
+            }
+        }
+    }
+
+    private record CraftOutcome(boolean ok, ItemStack output, String message) {
+    }
+
+    /** 睡床跳过夜晚。 */
+    public String sleep() {
+        if (closed) {
+            return "AI 玩家已移除";
+        }
+        long dayTime = bot.serverLevel().getDayTime();
+        long timeOfDay = (dayTime % 24000L + 24000L) % 24000L;
+        if (timeOfDay < 12542L) {
+            return "现在还是白天，睡不了；等天黑了再睡";
+        }
+        ServerLevel level = bot.serverLevel();
+        BlockPos center = bot.blockPosition();
+        BlockPos bed = null;
+        double best = Double.MAX_VALUE;
+        for (int dx = -8; dx <= 8; dx++) {
+            for (int dy = -3; dy <= 3; dy++) {
+                for (int dz = -8; dz <= 8; dz++) {
+                    BlockPos pos = center.offset(dx, dy, dz);
+                    String id = BuiltInRegistries.BLOCK.getKey(level.getBlockState(pos).getBlock()).toString();
+                    if (!id.endsWith("_bed")) {
+                        continue;
+                    }
+                    double distance = pos.distSqr(center);
+                    if (distance < best && hasLineOfSight(bot.getEyePosition(), pos)) {
+                        best = distance;
+                        bed = pos;
+                    }
+                }
+            }
+        }
+        if (bed == null) {
+            return "8 格内没有看得见的床";
+        }
+        if (bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(bed)) > 4.5 * 4.5) {
+            return "床在 (" + bed.getX() + ", " + bed.getY() + ", " + bed.getZ() + ")，先 move_to 到床边";
+        }
+        face(Vec3.atCenterOf(bed).x, Vec3.atCenterOf(bed).y, Vec3.atCenterOf(bed).z);
+        var sleepResult = bot.startSleepInBed(bed);
+        if (sleepResult.left().isPresent()) {
+            return "睡不了：" + sleepResult.left().get().getMessage().getString();
+        }
+        return "躺下睡了（" + bed.getX() + ", " + bed.getY() + ", " + bed.getZ() + "）";
+    }
+
+    private void give(ItemStack stack) {
+        if (!bot.getInventory().add(stack) && !stack.isEmpty()) {
+            dropStack(stack);
+        }
+    }
+
+    // ------------------------------------------------------------------
     // 信息
     // ------------------------------------------------------------------
 
@@ -1561,8 +2576,8 @@ public final class BotController {
         StringBuilder sb = new StringBuilder();
         sb.append("AI 玩家 ").append(bot.getName().getString())
                 .append(" @ (").append(fmt(bot.getX())).append(", ").append(fmt(bot.getY())).append(", ").append(fmt(bot.getZ())).append(")")
-                .append("，维度 ").append(bot.level().dimension().location())
-                .append("，").append(bot.level().canSeeSky(bot.blockPosition()) ? "露天" : "有遮挡")
+                .append("，维度 ").append(bot.serverLevel().dimension().location())
+                .append("，").append(bot.serverLevel().canSeeSkyFromBelowWater(bot.blockPosition()) ? "露天" : "有遮挡")
                 .append("，生命 ").append(fmt(bot.getHealth())).append("/").append(fmt(bot.getMaxHealth()))
                 .append("，饱食度 ").append(bot.getFoodData().getFoodLevel()).append("/20")
                 .append("，护甲 ").append(bot.getArmorValue())
@@ -1593,6 +2608,9 @@ public final class BotController {
                 .append(String.format(Locale.ROOT, "%02d:%02d", clock / 1000, clock % 1000 * 60 / 1000))
                 .append("，现实时间 ").append(LocalDateTime.now().format(CLOCK_FORMAT))
                 .append("，朝向 ").append(facing());
+        if (bot.serverLevel().isRaining()) {
+            sb.append(bot.serverLevel().isThundering() ? "，正在雷雨" : "，正在下雨");
+        }
         if (moveFuture != null) {
             sb.append("，正在移动（还剩 ").append(Math.max(0, path.size() - pathIndex)).append(" 格）");
         }
@@ -1609,7 +2627,7 @@ public final class BotController {
             }
             String name = player.getName().getString();
             String pos = " @ (" + player.getBlockX() + ", " + player.getBlockY() + ", " + player.getBlockZ() + ")";
-            if (player.level() != bot.level()) {
+            if (player.level() != bot.serverLevel()) {
                 nearby.add(name + " 在 " + player.level().dimension().location().getPath() + pos + "，跟你不在同一个维度");
                 continue;
             }
@@ -1624,6 +2642,10 @@ public final class BotController {
             sb.append("\n").append(damage);
         }
         sb.append(recentAlerts());
+        if (AiConfig.get().statusInventory) {
+            sb.append("\n").append(inventorySummary());
+            sb.append("\n").append(equipment());
+        }
         return sb.toString();
     }
 

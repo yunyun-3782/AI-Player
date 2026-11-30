@@ -34,7 +34,12 @@ public final class AiConfig {
     public Map<String, String> keys = new LinkedHashMap<>();
     public double temperature = 0.7;
     public int maxTokens = 4096;
-    public int maxToolRounds = 16;
+    /** 一轮对话最多调用多少次工具。复杂建造/采集任务会用到很多步，太小会一直“做太久了”。 */
+    public int maxToolRounds = 40;
+    /** 一个长期任务最多自动续跑多少分钟，到点才真正歇下来。 */
+    public int taskMaxMinutes = 20;
+    /** 短期对话的历史预算（字），超了把最老的一段归档进 journal 并让 AI 整理记忆。 */
+    public int historyCharBudget = 30000;
     /**
      * 思考模式（DeepSeek 系）：auto = 第一轮先想、后面执行不想、聊天不想；on = 每轮都想；off = 全关。
      * 关掉能明显变快，代价是复杂情况容易犯傻。
@@ -47,6 +52,8 @@ public final class AiConfig {
     public String systemPrompt = "";
     /** 当前模型是否支持图片输入。纯文本模型（如 deepseek-v4-pro）请关掉，否则截图会报错。 */
     public boolean vision = true;
+    /** 每轮状态里带一份背包摘要（快捷栏、护甲、主要物品），不然模型看不见自己有什么。 */
+    public boolean statusInventory = true;
     public boolean autoRespond = true;
     /** 开服就自动生成一个 AI 玩家。 */
     public boolean autoSpawn = true;
@@ -59,7 +66,21 @@ public final class AiConfig {
     public boolean perception = true;
     /** 任务连续执行：多步任务没做完时自动接着做，不用玩家催。 */
     public boolean taskLoop = true;
+    /** 长期记忆：AI 自己写 config/aiplayer/memory/*.md，还有自己的 profile.md。 */
+    public Memory memory = new Memory();
     public Bridge bridge = new Bridge();
+
+    public static final class Memory {
+        public boolean enabled = true;
+        /** 主题记忆最多多少个文件。 */
+        public int maxFiles = 64;
+        /** 单个记忆文件最多多少字。 */
+        public int maxFileChars = 24000;
+        /** 交接文档建议至少多少字（写短了会提示，但不拦）。 */
+        public int handoverMinChars = 600;
+        /** 短期对话被裁掉时自动归档进 journal。 */
+        public boolean autoJournal = true;
+    }
 
     public static final class Bridge {
         public boolean enabled = true;
@@ -119,6 +140,15 @@ public final class AiConfig {
             }
         }
         if (keys == null) keys = new LinkedHashMap<>();
+        if (memory == null) memory = new Memory();
+        if (memory.maxFiles < 8) memory.maxFiles = 8;
+        if (memory.maxFiles > 512) memory.maxFiles = 512;
+        if (memory.maxFileChars < 2000) memory.maxFileChars = 24000;
+        if (memory.handoverMinChars < 100) memory.handoverMinChars = 600;
+        if (taskMaxMinutes < 1) taskMaxMinutes = 20;
+        if (taskMaxMinutes > 240) taskMaxMinutes = 240;
+        if (historyCharBudget < 4000) historyCharBudget = 30000;
+        if (historyCharBudget > 200000) historyCharBudget = 200000;
         if (bridge == null) bridge = new Bridge();
         if (bridge.host == null || bridge.host.isBlank()) bridge.host = "127.0.0.1";
         if (bridge.port < 1 || bridge.port > 65535) bridge.port = 8765;
@@ -136,7 +166,9 @@ public final class AiConfig {
             reasoningEffort = "high";
         }
         if (maxTokens < 256) maxTokens = 4096;
-        if (maxToolRounds < 1) maxToolRounds = 16;
+        // 16 是旧默认值；老配置里的 16 多半是没改过，顺手抬到新默认
+        if (maxToolRounds == 16) maxToolRounds = 40;
+        if (maxToolRounds < 1) maxToolRounds = 40;
         if (autonomyIntervalSeconds < 5) autonomyIntervalSeconds = 5;
         if (autonomyIntervalSeconds > 600) autonomyIntervalSeconds = 600;
         return this;

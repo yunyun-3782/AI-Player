@@ -2,6 +2,7 @@ package com.caellab.aiplayer.mc;
 
 import com.caellab.aiplayer.agent.AgentHost;
 import com.caellab.aiplayer.agent.AiAgent;
+import com.caellab.aiplayer.agent.Timeline;
 import com.caellab.aiplayer.bridge.BridgeServer;
 import com.caellab.aiplayer.config.AiConfig;
 import com.caellab.aiplayer.llm.LlmClient;
@@ -10,6 +11,8 @@ import com.caellab.aiplayer.mc.bot.BotController;
 import com.caellab.aiplayer.mc.bot.McTools;
 import com.caellab.aiplayer.mc.command.AiPlayerCommand;
 import com.caellab.aiplayer.mc.net.ScreenshotBridge;
+import com.caellab.aiplayer.memory.MemoryStore;
+import com.caellab.aiplayer.memory.WaypointStore;
 import com.caellab.aiplayer.tools.ToolRegistry;
 import com.google.gson.JsonObject;
 import net.fabricmc.api.ModInitializer;
@@ -19,16 +22,24 @@ import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.Vec3;
 
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 
@@ -46,6 +57,10 @@ public final class AiPlayerMod implements ModInitializer {
     private static long nextPerceptionTick;
     private static long idleUntilTick;
     private static int deadTicks;
+    /** 上一次死亡的现场，重生后交给 AI，别让它装没死过。 */
+    private static String lastDeathInfo;
+    private static boolean deathHandled;
+    private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm:ss");
 
     private static final List<String> chatBuffer = new ArrayList<>();
     private static final int CHAT_BATCH_TICKS = 40;
@@ -55,11 +70,15 @@ public final class AiPlayerMod implements ModInitializer {
     @Override
     public void onInitialize() {
         AiConfig.init(FabricLoader.getInstance().getConfigDir());
+        MemoryStore.init(FabricLoader.getInstance().getConfigDir());
+        WaypointStore.init(FabricLoader.getInstance().getConfigDir());
         ScreenshotBridge.register();
         AiPlayerCommand.register();
 
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
             SERVER = server;
+            Timeline.get().clear();
+            Timeline.get().record("server", "服务器启动");
             TOOLS = McTools.create();
             AGENT = new AiAgent(new LlmClient(AiConfig::get), new Host(server), AiConfig::get);
             BRIDGE = new BridgeServer(AiConfig::get, TOOLS, AiPlayerMod::worldState,
@@ -105,6 +124,8 @@ public final class AiPlayerMod implements ModInitializer {
             SERVER = null;
             deadTicks = 0;
             idleUntilTick = 0;
+            lastDeathInfo = null;
+            deathHandled = false;
         });
 
         ServerMessageEvents.CHAT_MESSAGE.register((message, sender, params) -> {
@@ -115,6 +136,7 @@ public final class AiPlayerMod implements ModInitializer {
             if (BRIDGE != null) {
                 BRIDGE.broadcastChat(sender.getName().getString(), text);
             }
+            Timeline.get().record("chat", sender.getName().getString() + "：" + text);
             AiAgent agent = AGENT;
             if (agent == null || BOT == null || !AiConfig.get().autoRespond || text.isBlank()) {
                 return;
@@ -317,7 +339,7 @@ public final class AiPlayerMod implements ModInitializer {
         return "已把 AI 玩家改名为 " + name + "，" + result;
     }
 
-    /** 不无敌时万一死了，过 5 秒自动收尸并按需重新生成。 */
+    /** 不无敌时万一死了，过 5 秒自动收尸并按需重新生成；对话和记忆都保留。 */
     private static void tickDeadBot(MinecraftServer server) {
         AiPlayerEntity bot = BOT;
         if (bot == null || !bot.isDeadOrDying()) {
@@ -327,6 +349,10 @@ public final class AiPlayerMod implements ModInitializer {
         if (CONTROLLER != null) {
             CONTROLLER.shutdown();
         }
+        // die() 没来得及回调的兜底：至少把死亡现场记下来
+        if (!deathHandled) {
+            onBotDeath(bot, null);
+        }
         deadTicks++;
         if (deadTicks < 100) {
             return;
@@ -335,28 +361,103 @@ public final class AiPlayerMod implements ModInitializer {
         boolean respawn = AiConfig.get().autoSpawn;
         removeBot();
         if (respawn) {
-            spawnBot(server, server.overworld(), server.overworld().getRespawnData().pos());
+            spawnBot(server, server.overworld(), server.overworld().getRespawnData().pos(), 6, 16, true);
         }
     }
 
+    /** 死亡现场：死因、凶手、坐标、背包。die() 在掉落物品之前调用，所以这里还能看到原背包。 */
+    public static void onBotDeath(AiPlayerEntity bot, DamageSource source) {
+        if (deathHandled) {
+            return;
+        }
+        deathHandled = true;
+        String cause = source == null ? "未知" : BotController.damageCause(source);
+        Entity attacker = source == null ? null : source.getEntity();
+        String who = attacker == null || attacker == bot ? ""
+                : "，凶手：" + attacker.getName().getString() + "（"
+                + BuiltInRegistries.ENTITY_TYPE.getKey(attacker.getType()) + "）";
+        String detail = "死因：" + cause + who
+                + "；死亡地点 (" + bot.getBlockX() + ", " + bot.getBlockY() + ", " + bot.getBlockZ()
+                + ") · " + bot.level().dimension().identifier().getPath()
+                + "；当时背包：" + topInventory(bot);
+        lastDeathInfo = detail;
+        if (MemoryStore.ready() && AiConfig.get().memory.enabled) {
+            // 自动落一个 deaths.md，索引里每轮都能看到，免得它下次又忘了自己死过
+            MemoryStore.get().append("deaths",
+                    "[" + LocalDateTime.now().format(CLOCK) + "] " + detail);
+        }
+        if (AGENT != null) {
+            AGENT.onDeath(detail);
+        } else {
+            Timeline.get().record("death", detail);
+            if (MemoryStore.ready()) {
+                MemoryStore.get().journalAppend("死亡：" + detail);
+            }
+        }
+    }
+
+    private static String topInventory(AiPlayerEntity bot) {
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        for (int i = 0; i < 36; i++) {
+            ItemStack stack = bot.getInventory().getItem(i);
+            if (stack.isEmpty()) {
+                continue;
+            }
+            counts.merge(BuiltInRegistries.ITEM.getKey(stack.getItem()).toString().replace("minecraft:", ""),
+                    stack.getCount(), Integer::sum);
+        }
+        if (counts.isEmpty()) {
+            return "空";
+        }
+        StringBuilder sb = new StringBuilder();
+        int shown = 0;
+        for (Map.Entry<String, Integer> entry : counts.entrySet()) {
+            if (shown > 0) {
+                sb.append("、");
+            }
+            sb.append(entry.getKey()).append("x").append(entry.getValue());
+            if (++shown >= 8) {
+                sb.append("……");
+                break;
+            }
+        }
+        return sb.toString();
+    }
+
     public static String spawnBot(MinecraftServer server, ServerLevel level, BlockPos base) {
-        return spawnBot(server, level, base, 6, 16);
+        return spawnBot(server, level, base, 6, 16, false);
     }
 
     public static String spawnBot(MinecraftServer server, ServerLevel level, BlockPos base,
                                   int minDistance, int maxDistance) {
+        return spawnBot(server, level, base, minDistance, maxDistance, false);
+    }
+
+    private static String spawnBot(MinecraftServer server, ServerLevel level, BlockPos base,
+                                   int minDistance, int maxDistance, boolean afterDeath) {
         if (BOT != null && !BOT.isRemoved() && !BOT.isDeadOrDying()) {
             return "AI 玩家已经在世界里了";
         }
         if (BOT != null) {
             removeBot();
         }
+        deathHandled = false;
         BlockPos surface = findSurfaceSpawn(level, base, Math.max(0, minDistance), Math.max(minDistance, maxDistance));
         Vec3 pos = new Vec3(surface.getX() + 0.5, surface.getY(), surface.getZ() + 0.5);
         AiPlayerEntity bot = AiPlayerEntity.create(server, level, AiConfig.get().botName, pos, 0f);
         bot.setPermanentlyInvulnerable(AiConfig.get().invulnerable);
         BOT = bot;
         CONTROLLER = new BotController(server, bot);
+        if (AGENT != null) {
+            String detail = "位置 (" + surface.getX() + ", " + surface.getY() + ", " + surface.getZ()
+                    + ") · " + level.dimension().identifier().getPath();
+            if (afterDeath) {
+                AGENT.onRespawn(detail + (lastDeathInfo == null ? "" : "。\n上次死亡：" + lastDeathInfo));
+            } else {
+                AGENT.onJoin(detail);
+            }
+        }
+        lastDeathInfo = null;
         return "已生成 AI 玩家 " + AiConfig.get().botName
                 + " @ (" + surface.getX() + ", " + surface.getY() + ", " + surface.getZ() + ")";
     }
@@ -428,12 +529,22 @@ public final class AiPlayerMod implements ModInitializer {
             CONTROLLER.shutdown();
             CONTROLLER = null;
         }
-        if (AGENT != null) {
-            AGENT.reset();
-        }
+        // 注意：不在这里 reset Agent。死亡/收回/改名都不该让 AI 忘记刚才发生了什么；
+        // 真要清空短期对话用 /aiplayer reset（会先写交接文档）或 resetConversation()。
         bot.level().getServer().getPlayerList().remove(bot);
         bot.discard();
         return "已移除 AI 玩家";
+    }
+
+    /** 手动清空短期对话；长期记忆和档案不动。 */
+    public static String resetConversation() {
+        AiAgent agent = AGENT;
+        if (agent == null) {
+            return "AI 还没准备好";
+        }
+        agent.reset();
+        Timeline.get().record("memory", "短期对话被手动清空");
+        return "短期对话已清空；长期记忆、档案和路点都还在";
     }
 
     /** 运行中直接改无敌，玩家不用去翻配置文件。 */
@@ -478,6 +589,9 @@ public final class AiPlayerMod implements ModInitializer {
                 .append("，任务续跑：").append(config.taskLoop ? "开（没做完自动接着做）" : "关");
         sb.append("\n提示词：").append(config.systemPrompt == null || config.systemPrompt.isBlank()
                 ? "内置默认" : "自定义（" + config.systemPrompt.length() + " 字）");
+        if (MemoryStore.ready()) {
+            sb.append("\n记忆：").append(MemoryStore.get().stats().replace("\n", "；"));
+        }
         if (isResting()) {
             sb.append("，休眠中（还剩 ").append(restRemainingSeconds()).append(" 秒）");
         }
@@ -501,6 +615,20 @@ public final class AiPlayerMod implements ModInitializer {
         @Override
         public String worldState() {
             return AiPlayerMod.worldState();
+        }
+
+        @Override
+        public String clockTag() {
+            String real = LocalDateTime.now().format(CLOCK);
+            AiPlayerEntity bot = BOT;
+            if (bot == null || bot.isRemoved() || bot.isDeadOrDying()) {
+                return real;
+            }
+            long dayTime = bot.level().getOverworldClockTime();
+            long day = dayTime / 24000L;
+            int clock = (int) ((dayTime % 24000L + 6000L) % 24000L);
+            return real + " · 第" + (day + 1) + "天 "
+                    + String.format(Locale.ROOT, "%02d:%02d", clock / 1000, clock % 1000 * 60 / 1000);
         }
 
         @Override
@@ -544,6 +672,7 @@ public final class AiPlayerMod implements ModInitializer {
                     Component.literal("<" + AiConfig.get().botName + "> ").withStyle(ChatFormatting.AQUA)
                             .append(Component.literal(text).withStyle(ChatFormatting.WHITE)),
                     false);
+            Timeline.get().record("chat", AiConfig.get().botName + "：" + text);
         }
 
         @Override

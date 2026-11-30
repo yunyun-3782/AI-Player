@@ -58,6 +58,15 @@ public final class AiPlayerEntity extends ServerPlayer {
     }
 
     @Override
+    public void die(DamageSource source) {
+        // 趁背包还没掉一地，先把死亡现场交给 Agent（会写进时间线、journal 和对话）
+        if (this == AiPlayerMod.BOT) {
+            AiPlayerMod.onBotDeath(this, source);
+        }
+        super.die(source);
+    }
+
+    @Override
     public String getIpAddress() {
         return "127.0.0.1";
     }

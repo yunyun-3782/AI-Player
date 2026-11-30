@@ -1,7 +1,11 @@
 package com.caellab.aiplayer.mc.bot;
 
 import com.caellab.aiplayer.agent.AiAgent;
+import com.caellab.aiplayer.agent.Timeline;
 import com.caellab.aiplayer.mc.AiPlayerMod;
+import com.caellab.aiplayer.memory.MemoryStore;
+import com.caellab.aiplayer.memory.WaypointStore;
+import com.caellab.aiplayer.tools.MemoryTools;
 import com.caellab.aiplayer.tools.Tool;
 import com.caellab.aiplayer.tools.ToolRegistry;
 import com.caellab.aiplayer.tools.ToolSpec;
@@ -23,8 +27,9 @@ public final class McTools {
 
     public static ToolRegistry create() {
         ToolRegistry registry = new ToolRegistry();
+        MemoryTools.register(registry);
 
-        registry.register(tool("get_status", "查看 AI 玩家当前的现实时间、游戏时间、坐标、朝向、维度、生命、饱食度、主手物品、附近玩家坐标和伤害记录。", true,
+        registry.register(tool("get_status", "查看 AI 玩家当前的现实时间、游戏时间、坐标、朝向、维度、生命、饱食度、主手物品、背包摘要、装备、附近玩家坐标和伤害记录。", true,
                 schema(new JsonObject()), args -> done(statusText())));
 
         registry.register(tool("get_recent_damage", "查看最近受到的伤害：什么打掉的、掉了多少、攻击者现在在哪。血量掉了但状态里的记录不够细时用它。", true,
@@ -67,8 +72,9 @@ public final class McTools {
                         intArg(args, "count", 8), intArg(args, "radius", 12))));
 
         registry.register(tool("run_plan", "把一串动作写成脚本一次交出去，本地按顺序跑完，中途不用再等模型。一行一条指令："
-                        + "go x y z / mine x y z / collect 方块 [数量] [半径] / place x y z [方块] / attack [实体] / "
-                        + "look x y z / wait tick / say 文字 / eat / slot 0-8 / stop。"
+                        + "go x y z / goto x y z（远距离分段走） / mine x y z / collect 方块 [数量] [半径] / place x y z [方块] / "
+                        + "attack [实体] / look x y z / wait tick / say 文字 / eat / slot 0-8 / jump / pillar 格数 / "
+                        + "dig 格数 / craft 物品 [数量] / sleep / flee / use x y z / stop。"
                         + "最多 32 行，某一步失败就停下并告诉你卡在哪。多步任务（砍木头→走回→放好）用它，别一格一格调。", false,
                 schema(props(prop("script", "多行脚本，一行一条指令")), "script"),
                 args -> controller().runPlan(strArg(args, "script", ""))));
@@ -150,6 +156,202 @@ public final class McTools {
         registry.register(tool("wait", "原地等待若干 tick（20 tick = 1 秒），等世界状态变化。", false,
                 schema(props(prop("ticks", "整数，等待 tick 数，默认 20，最大 200"))),
                 args -> controller().waitTicks(intArg(args, "ticks", 20))));
+
+        // ------------------------------------------------------------------
+        // 时间线 / 聊天 / 查询
+        // ------------------------------------------------------------------
+
+        registry.register(tool("get_timeline", "查事件时间线：聊天、受伤、死亡、重生、任务、记忆操作按时间排列。"
+                        + "想搞清楚「先后顺序、刚才发生了什么」时用它；系统状态里只带最近几条。", true,
+                schema(props(
+                        prop("seconds", "整数，往回看多少秒，默认 300，最大 3600"),
+                        prop("category", "可选，只看某类：chat / damage / death / respawn / task / memory / ai"))),
+                args -> {
+                    int seconds = intArg(args, "seconds", 300);
+                    String category = strArg(args, "category", "");
+                    var events = Timeline.get().sinceSeconds(seconds);
+                    StringBuilder sb = new StringBuilder("最近 " + seconds + " 秒的事件");
+                    if (category != null && !category.isBlank()) {
+                        sb.append("（只看 ").append(category).append("）");
+                    }
+                    sb.append("：");
+                    int shown = 0;
+                    for (Timeline.Event event : events) {
+                        if (category != null && !category.isBlank() && !category.equals(event.category)) {
+                            continue;
+                        }
+                        sb.append("\n- ").append(event);
+                        shown++;
+                    }
+                    if (shown == 0) {
+                        return done("最近 " + seconds + " 秒没有符合条件的事件");
+                    }
+                    return done(sb.toString());
+                }));
+
+        registry.register(tool("get_chat_history", "查最近的玩家聊天记录（带时间）。想回忆「谁说过什么」时用。", true,
+                schema(props(prop("count", "整数，最近多少条，默认 30，最大 100"))),
+                args -> done(Timeline.get().reportCategory("chat", intArg(args, "count", 30)))));
+
+        registry.register(tool("get_block_info", "查一个方块的详细信息：id、硬度、是不是容器、能不能看见、离你多远。", true,
+                schema(props(
+                        prop("x", "整数，方块 x"),
+                        prop("y", "整数，方块 y"),
+                        prop("z", "整数，方块 z")), "x", "y", "z"),
+                args -> done(controller().blockInfo(intArg(args, "x"), intArg(args, "y"), intArg(args, "z")))));
+
+        registry.register(tool("list_players", "列出服务器所有在线玩家：坐标、维度、生命、离你多远。", true,
+                schema(new JsonObject()), args -> done(controller().listPlayers())));
+
+        registry.register(tool("go_to_player", "走到某个玩家旁边；距离远会自动分几段走。", false,
+                schema(props(prop("name", "玩家名字，可以只写一部分")), "name"),
+                args -> controller().goToPlayer(strArg(args, "name", ""))));
+
+        registry.register(tool("look_at_player", "转头看向某个玩家。", false,
+                schema(props(prop("name", "玩家名字")), "name"),
+                args -> done(controller().lookAtPlayer(strArg(args, "name", "")))));
+
+        registry.register(tool("count_item", "数一数背包里某种物品有多少个。", true,
+                schema(props(prop("item", "物品 id，例如 minecraft:oak_log")), "item"),
+                args -> done(controller().countItem(strArg(args, "item", "")))));
+
+        registry.register(tool("get_equipment", "查看当前装备：头盔、胸甲、护腿、靴子、副手、主手。", true,
+                schema(new JsonObject()), args -> done(controller().equipment())));
+
+        registry.register(tool("equip_best_armor", "自动把背包里最好的护甲换上（按材质比较，不看附魔）。", false,
+                schema(new JsonObject()), args -> done(controller().equipBestArmor())));
+
+        // ------------------------------------------------------------------
+        // 生存动作
+        // ------------------------------------------------------------------
+
+        registry.register(tool("flee", "从最近的敌对生物身边跑开，自动找一条能走的路。打不过时用。", false,
+                schema(new JsonObject()), args -> controller().flee()));
+
+        registry.register(tool("jump", "原地跳一下。", false,
+                schema(new JsonObject()), args -> done(controller().jump())));
+
+        registry.register(tool("pillar_up", "垫柱子：跳起来把主手的方块放到脚下，一格一格往上。被怪围住时保命用。", false,
+                schema(props(prop("blocks", "整数，垫几格，默认 3，最大 16"))),
+                args -> controller().pillarUp(intArg(args, "blocks", 3))));
+
+        registry.register(tool("dig_down", "往下挖一条竖井，边挖边下落，一次最多 8 格；脚下是岩浆会自动停。", false,
+                schema(props(prop("blocks", "整数，挖几格，默认 3，最大 8"))),
+                args -> controller().digDown(intArg(args, "blocks", 3))));
+
+        registry.register(tool("use_block", "右键一个方块（开门、按钮、拉杆、工作台等），走原版交互逻辑。", false,
+                schema(props(
+                        prop("x", "整数，方块 x"),
+                        prop("y", "整数，方块 y"),
+                        prop("z", "整数，方块 z")), "x", "y", "z"),
+                args -> done(controller().useBlock(intArg(args, "x"), intArg(args, "y"), intArg(args, "z")))));
+
+        registry.register(tool("sleep", "天黑了的话找附近的床躺下睡到天亮；白天会拒绝。", false,
+                schema(new JsonObject()), args -> done(controller().sleep())));
+
+        // ------------------------------------------------------------------
+        // 容器
+        // ------------------------------------------------------------------
+
+        registry.register(tool("container_read", "不打开界面直接看容器（箱子/木桶/熔炉/漏斗）里有什么，带格子编号。", true,
+                schema(props(
+                        prop("x", "整数，容器 x"),
+                        prop("y", "整数，容器 y"),
+                        prop("z", "整数，容器 z")), "x", "y", "z"),
+                args -> done(controller().containerRead(intArg(args, "x"), intArg(args, "y"), intArg(args, "z")))));
+
+        registry.register(tool("container_take", "从容器里取出物品放进自己背包（不用打开界面）。", false,
+                schema(props(
+                        prop("x", "整数，容器 x"),
+                        prop("y", "整数，容器 y"),
+                        prop("z", "整数，容器 z"),
+                        prop("item", "物品 id，例如 minecraft:iron_ingot"),
+                        prop("count", "整数，取几个，默认整组/最多 256")), "x", "y", "z", "item"),
+                args -> done(controller().containerTake(intArg(args, "x"), intArg(args, "y"),
+                        intArg(args, "z"), strArg(args, "item", ""), intArg(args, "count", 0)))));
+
+        registry.register(tool("container_put", "把自己背包里的物品放进容器（不用打开界面）。", false,
+                schema(props(
+                        prop("x", "整数，容器 x"),
+                        prop("y", "整数，容器 y"),
+                        prop("z", "整数，容器 z"),
+                        prop("item", "物品 id；不填写主手"),
+                        prop("count", "整数，放几个，默认全部")), "x", "y", "z"),
+                args -> done(controller().containerPut(intArg(args, "x"), intArg(args, "y"),
+                        intArg(args, "z"), strArg(args, "item", null), intArg(args, "count", 0)))));
+
+        // ------------------------------------------------------------------
+        // 合成
+        // ------------------------------------------------------------------
+
+        registry.register(tool("craft", "合成物品：自动从背包凑材料，按原版配方产出。"
+                        + "木板、木棍、工作台、火把这类 2x2 配方直接合成；3x3 配方（镐、斧、剑、熔炉等）"
+                        + "需要附近 5 格内有看得见的工作台。",
+                false,
+                schema(props(
+                        prop("item", "物品 id，例如 minecraft:stone_pickaxe"),
+                        prop("count", "整数，要几个，默认 1，最大 64")), "item"),
+                args -> done(controller().craft(strArg(args, "item", ""), intArg(args, "count", 1)))));
+
+        // ------------------------------------------------------------------
+        // 路点
+        // ------------------------------------------------------------------
+
+        registry.register(tool("waypoint_save", "记住一个地点（家、矿洞、箱子、玩家基地）。之后可以用 waypoint_goto 走过去。", false,
+                schema(props(
+                        prop("name", "路点名字，例如 base / mine_entrance"),
+                        prop("note", "可选，备注，例如「玩家的房子，别拆」")), "name"),
+                args -> {
+                    var bot = controller().bot();
+                    String name = strArg(args, "name", "");
+                    String result = WaypointStore.get().save(name, bot.getBlockX(), bot.getBlockY(),
+                            bot.getBlockZ(), controller().dimensionId(), strArg(args, "note", ""));
+                    Timeline.get().record("memory", "记路点：" + result);
+                    return done(result);
+                }));
+
+        registry.register(tool("waypoint_list", "列出记过的所有路点。", true,
+                schema(new JsonObject()), args -> done(WaypointStore.get().list())));
+
+        registry.register(tool("waypoint_goto", "走到记过的路点；远的话自动分几段走。", false,
+                schema(props(prop("name", "路点名字")), "name"),
+                args -> {
+                    String name = strArg(args, "name", "");
+                    WaypointStore.Waypoint waypoint = WaypointStore.get().find(name);
+                    if (waypoint == null) {
+                        return done("没有这个路点：" + name + "。用 waypoint_list 看看有哪些");
+                    }
+                    if (!waypoint.dimension.equals(controller().dimensionId())) {
+                        return done("路点 " + waypoint.name + " 在 " + waypoint.dimension
+                                + "，和你不在同一个维度");
+                    }
+                    return controller().goToBlock(waypoint.x, waypoint.y, waypoint.z)
+                            .thenApply(message -> message + "（到达路点 " + waypoint.name + "）");
+                }));
+
+        registry.register(tool("waypoint_delete", "删掉一个路点。", false,
+                schema(props(prop("name", "路点名字")), "name"),
+                args -> done(WaypointStore.get().remove(strArg(args, "name", "")))));
+
+        registry.register(tool("skill_run", "运行存过的技能（memory 里 type=skill 的 run_plan 脚本）。同类任务不用重新想步骤。", false,
+                schema(props(prop("name", "技能名字，例如 chop_tree")), "name"),
+                args -> {
+                    String name = strArg(args, "name", "");
+                    if (!MemoryStore.ready()) {
+                        return done("记忆系统没初始化");
+                    }
+                    String text = MemoryStore.get().read(name);
+                    if (text.startsWith("没有这个记忆")) {
+                        return done(text);
+                    }
+                    int start = text.indexOf("```");
+                    int end = start < 0 ? -1 : text.indexOf("```", start + 3);
+                    if (start < 0 || end < 0) {
+                        return done("技能 " + name + " 里没有 ``` 包起来的脚本；用 skill_save 重新存");
+                    }
+                    String script = text.substring(start + 3, end).trim();
+                    return controller().runPlan(script);
+                }));
 
         return registry;
     }
@@ -279,7 +481,7 @@ public final class McTools {
     /** 名字里带 radius/ticks/x/y/z 的参数按数字处理，其余按字符串。 */
     private static String typeOf(String name) {
         return switch (name) {
-            case "radius", "ticks", "count", "slot", "max_width", "minutes", "seconds" -> "integer";
+            case "radius", "ticks", "count", "slot", "max_width", "minutes", "seconds", "blocks", "lines" -> "integer";
             case "x", "y", "z" -> "number";
             default -> "string";
         };

@@ -1,10 +1,12 @@
 package com.caellab.aiplayer.mc.command;
 
+import com.caellab.aiplayer.agent.AiAgent;
 import com.caellab.aiplayer.bridge.BridgeServer;
 import com.caellab.aiplayer.config.AiConfig;
 import com.caellab.aiplayer.llm.Provider;
 import com.caellab.aiplayer.llm.Providers;
 import com.caellab.aiplayer.mc.AiPlayerMod;
+import com.caellab.aiplayer.memory.MemoryStore;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.minecraft.commands.CommandSourceStack;
@@ -305,6 +307,47 @@ public final class AiPlayerCommand {
                                     say(context.getSource(), AiPlayerMod.settingsSummary());
                                     return 1;
                                 }))
+                        .then(Commands.literal("memory")
+                                .requires(AiPlayerCommand::canUse)
+                                .executes(context -> {
+                                    say(context.getSource(), MemoryStore.ready()
+                                            ? MemoryStore.get().stats()
+                                            : "记忆系统没初始化");
+                                    return 1;
+                                })
+                                .then(Commands.literal("list").executes(context -> {
+                                    say(context.getSource(), MemoryStore.get().indexText());
+                                    return 1;
+                                }))
+                                .then(Commands.literal("read")
+                                        .then(Commands.argument("name", StringArgumentType.word())
+                                                .executes(context -> {
+                                                    say(context.getSource(), MemoryStore.get().read(
+                                                            StringArgumentType.getString(context, "name")));
+                                                    return 1;
+                                                })))
+                                .then(Commands.literal("handover").executes(context ->
+                                        writeHandover(context.getSource())))
+                                .then(Commands.literal("clear")
+                                        .executes(context -> clearMemory(context.getSource(), false))
+                                        .then(Commands.literal("force").executes(context ->
+                                                clearMemory(context.getSource(), true)))))
+                        .then(Commands.literal("reset")
+                                .requires(AiPlayerCommand::canUse)
+                                .executes(context -> resetConversation(context.getSource(), false))
+                                .then(Commands.literal("force").executes(context ->
+                                        resetConversation(context.getSource(), true))))
+                        .then(Commands.literal("profile")
+                                .requires(AiPlayerCommand::canUse)
+                                .executes(context -> {
+                                    if (!MemoryStore.ready()) {
+                                        fail(context.getSource(), "记忆系统没初始化");
+                                        return 0;
+                                    }
+                                    say(context.getSource(), "档案：" + MemoryStore.get().profilePath()
+                                            + "\n" + MemoryStore.get().readProfile());
+                                    return 1;
+                                }))
                         .then(Commands.literal("bridge")
                                 .requires(AiPlayerCommand::canUse)
                                 .then(Commands.literal("token")
@@ -338,6 +381,97 @@ public final class AiPlayerCommand {
                 || source.permissions().hasPermission(Permissions.COMMANDS_GAMEMASTER));
     }
 
+    private static int writeHandover(CommandSourceStack source) {
+        AiAgent agent = AiPlayerMod.AGENT;
+        if (agent == null || !MemoryStore.ready()) {
+            fail(source, "AI 或记忆系统还没准备好");
+            return 0;
+        }
+        long before = MemoryStore.get().handoverModified();
+        say(source, "让 AI 先写交接文档，写完会告诉你…");
+        agent.writeHandover("玩家要求写一份交接文档").whenComplete((text, error) -> {
+            MinecraftServer server = source.getServer();
+            if (server == null) {
+                return;
+            }
+            server.execute(() -> {
+                if (MemoryStore.get().handoverModified() > before) {
+                    say(source, "交接文档已更新（" + MemoryStore.get().handoverChars()
+                            + " 字）：" + MemoryStore.get().directory().resolve("handover.md"));
+                } else {
+                    fail(source, "交接文档没写成" + (error == null ? "" : "：" + error.getMessage())
+                            + "。先确认 API Key 和模型可用");
+                }
+            });
+        });
+        return 1;
+    }
+
+    /** 清空长期记忆前先让 AI 写交接文档；写不成默认拒绝（force 强制）。 */
+    private static int clearMemory(CommandSourceStack source, boolean force) {
+        AiAgent agent = AiPlayerMod.AGENT;
+        if (agent == null || !MemoryStore.ready()) {
+            fail(source, "AI 或记忆系统还没准备好");
+            return 0;
+        }
+        long before = MemoryStore.get().handoverModified();
+        say(source, "先让 AI 写交接文档，写完再清空主题记忆…");
+        agent.writeHandover("玩家执行了 /aiplayer memory clear，记忆即将清空").whenComplete((text, error) -> {
+            MinecraftServer server = source.getServer();
+            if (server == null) {
+                return;
+            }
+            server.execute(() -> {
+                boolean written = MemoryStore.get().handoverModified() > before;
+                int chars = MemoryStore.get().handoverChars();
+                int min = AiConfig.get().memory.handoverMinChars;
+                if (written && chars >= min) {
+                    say(source, MemoryStore.get().clear());
+                    say(source, "交接文档保留在 " + MemoryStore.get().directory().resolve("handover.md")
+                            + "（" + chars + " 字）");
+                } else if (force) {
+                    fail(source, "交接没写成或太短（" + chars + " 字），按 force 直接清空");
+                    say(source, MemoryStore.get().clear());
+                } else if (written) {
+                    fail(source, "交接文档只有 " + chars + " 字，太短了（至少 " + min
+                            + " 字）。让它再写详细点，或者用 /aiplayer memory clear force");
+                } else {
+                    fail(source, "交接文档没写成，先不清空；确认要硬清用 /aiplayer memory clear force");
+                }
+            });
+        });
+        return 1;
+    }
+
+    /** 清空短期对话前也先写交接；长期记忆文件不动。 */
+    private static int resetConversation(CommandSourceStack source, boolean force) {
+        AiAgent agent = AiPlayerMod.AGENT;
+        if (agent == null || !MemoryStore.ready()) {
+            fail(source, "AI 或记忆系统还没准备好");
+            return 0;
+        }
+        long before = MemoryStore.get().handoverModified();
+        say(source, "先写交接文档，再清空短期对话…");
+        agent.writeHandover("玩家执行了 /aiplayer reset，短期对话即将清空").whenComplete((text, error) -> {
+            MinecraftServer server = source.getServer();
+            if (server == null) {
+                return;
+            }
+            server.execute(() -> {
+                boolean written = MemoryStore.get().handoverModified() > before;
+                if (written || force) {
+                    say(source, AiPlayerMod.resetConversation());
+                    if (!written) {
+                        say(source, "（交接没写成，按 force 硬清了）");
+                    }
+                } else {
+                    fail(source, "交接文档没写成，先不清；确认要硬清用 /aiplayer reset force");
+                }
+            });
+        });
+        return 1;
+    }
+
     private static int spawn(CommandSourceStack source) {
         MinecraftServer server = source.getServer();
         ServerPlayer player = source.getPlayer();
@@ -357,6 +491,9 @@ public final class AiPlayerCommand {
         say(source, "prompt [文字|reset] — 自定义系统提示词（支持 {bot}、{state}）");
         say(source, "vision [on|off] — 图片输入开关；切换预设模型时会自动同步");
         say(source, "status — 查看模型、Bot、外部通道状态");
+        say(source, "memory [list|read <名字>|handover|clear [force]] — 长期记忆：查看/读/写交接/清空（清空前先让 AI 写交接）");
+        say(source, "reset [force] — 清空短期对话（同样先写交接；长期记忆和档案不动）");
+        say(source, "profile — 查看 AI 自己维护的档案 config/aiplayer/profile.md");
         say(source, "autonomy on|off — 自主行动开关");
         say(source, "invulnerable on|off — 无敌开关，改完立即生效（被打死会 5 秒后重生成）");
         say(source, "perception on|off — 周围感知：怪靠近、玩家挨打/走远时主动告诉 AI");
@@ -367,8 +504,9 @@ public final class AiPlayerCommand {
         say(source, "bridge token|restart — 外部通道 token / 重启");
         say(source, "权限：单人/局域网所有命令可用；专用服务器需要 OP");
         say(source, "外部接入：POST /ask {text}、POST /mcp（MCP）、GET /tools、POST /call、WS /ws");
-        say(source, "可用能力：截图、移动、挖掘、放置、攻击、背包、装备、进食、丢弃、使用物品、观察实体、idle 休眠…");
-        say(source, "配置文件 config/aiplayer.json：autoSpawn / invulnerable / autonomy / thinking / vision / systemPrompt / botName");
+        say(source, "可用能力：截图、移动、挖掘、放置、攻击、背包与装备、容器存取、合成、床、逃跑、垫柱、时间线、路点、记忆与技能、idle 休眠…");
+        say(source, "配置文件 config/aiplayer.json：autoSpawn / invulnerable / autonomy / thinking / vision / systemPrompt / botName / maxToolRounds / taskMaxMinutes / statusInventory / memory");
+        say(source, "记忆目录 config/aiplayer/memory/：MEMORY.md 索引、handover.md 交接、journal/ 流水账、主题 .md；档案 config/aiplayer/profile.md");
     }
 
     private static void say(CommandSourceStack source, String message) {

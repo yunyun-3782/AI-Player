@@ -24,6 +24,12 @@ public interface AgentHost {
     /** 把 AI 的最终回复发到聊天栏，同样要切回游戏线程。 */
     void onReply(String text);
 
+    /** 当前时间标签，拼在每条对话/工具结果前面，例如「18:03:22 · 第12天 08:33」。 */
+    default String clockTag() {
+        return java.time.LocalDateTime.now()
+                .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss"));
+    }
+
     Executor gameExecutor();
 
     boolean isBusy();
