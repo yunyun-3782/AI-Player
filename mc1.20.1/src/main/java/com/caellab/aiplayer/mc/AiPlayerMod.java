@@ -32,6 +32,7 @@ import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
 import java.time.LocalDateTime;
@@ -58,6 +59,8 @@ public final class AiPlayerMod implements ModInitializer {
     private static long nextPerceptionTick;
     private static long idleUntilTick;
     private static int deadTicks;
+    /** 玩家说话后，上一次为了让他先回应而打断动作的 tick。 */
+    private static long lastChatInterrupt;
     /** 上一次死亡的现场，重生后交给 AI，别让它装没死过。 */
     private static String lastDeathInfo;
     private static boolean deathHandled;
@@ -267,7 +270,7 @@ public final class AiPlayerMod implements ModInitializer {
         if (!config.autonomy || agent == null || BOT == null || BOT.isDeadOrDying() || BOT.isRemoved()) {
             return;
         }
-        if (isResting() || config.effectiveApiKey().isEmpty() || agent.isBusy() || agent.hasTask()) {
+        if (isResting() || config.effectiveApiKey().isEmpty() || agent.isBusy() || agent.hasTask() || agent.isPlayerWaiting()) {
             return;
         }
         long now = server.getTickCount();
@@ -293,7 +296,28 @@ public final class AiPlayerMod implements ModInitializer {
             }
             return;
         }
-        if (agent.isBusy() || server.getTickCount() < chatFlushTick) {
+        // 死了先别在阴间回话，等 5 秒重生后一起处理
+        if (BOT.isDeadOrDying() || BOT.isRemoved()) {
+            return;
+        }
+        if (agent.isBusy()) {
+            boolean waiting;
+            synchronized (chatBuffer) {
+                waiting = !chatBuffer.isEmpty();
+            }
+            long now = server.getTickCount();
+            // 玩家说完 2 秒 + 再等 2 秒还没空：打断长动作（挖矿/采集/寻路/计划），先回人
+            if (waiting && now >= chatFlushTick + 40 && now - lastChatInterrupt > 60) {
+                BotController controller = CONTROLLER;
+                if (controller != null) {
+                    lastChatInterrupt = now;
+                    Timeline.get().record("chat", "玩家在说话，先停下手上的动作回应");
+                    controller.stop();
+                }
+            }
+            return;
+        }
+        if (server.getTickCount() < chatFlushTick) {
             return;
         }
         List<String> batch;
@@ -457,6 +481,7 @@ public final class AiPlayerMod implements ModInitializer {
         bot.setInvulnerable(AiConfig.get().invulnerable);
         BOT = bot;
         CONTROLLER = new BotController(server, bot);
+        wake();
         if (AGENT != null) {
             String detail = "位置 (" + surface.getX() + ", " + surface.getY() + ", " + surface.getZ()
                     + ") · " + level.dimension().location().getPath();
@@ -483,7 +508,7 @@ public final class AiPlayerMod implements ModInitializer {
                     continue;
                 }
                 BlockPos feet = surfaceAt(level, x, z);
-                if (feet != null) {
+                if (feet != null && !hasHostilesNear(level, feet, 12)) {
                     return feet;
                 }
             }
@@ -526,6 +551,15 @@ public final class AiPlayerMod implements ModInitializer {
             return false;
         }
         return !level.getBlockState(feet.below()).getCollisionShape(level, feet.below()).isEmpty();
+    }
+
+    /** 出生点附近有怪就换一个，别一睁眼就站在苦力怕脸上。 */
+    private static boolean hasHostilesNear(ServerLevel level, BlockPos feet, double radius) {
+        AABB box = new AABB(feet.getX() - radius, feet.getY() - 4, feet.getZ() - radius,
+                feet.getX() + radius + 1, feet.getY() + 4, feet.getZ() + radius + 1);
+        return !level.getEntitiesOfClass(net.minecraft.world.entity.LivingEntity.class, box,
+                entity -> entity.isAlive() && entity instanceof net.minecraft.world.entity.monster.Enemy)
+                .isEmpty();
     }
 
     public static String removeBot() {
@@ -588,7 +622,8 @@ public final class AiPlayerMod implements ModInitializer {
         if (BOT != null) sb.append("）");
         sb.append("\n自主行动：").append(config.autonomy
                         ? "开（每 " + config.autonomyIntervalSeconds + " 秒）" : "关")
-                .append("，无敌：").append(config.invulnerable ? "开" : "关");
+                .append("，无敌：").append(config.invulnerable ? "开" : "关")
+                .append("，反射：").append(config.reflexes ? "开" : "关");
         if (BOT != null) {
             sb.append("（当前实体：").append(BOT.isInvulnerable() ? "无敌" : "会受伤").append("）");
         }

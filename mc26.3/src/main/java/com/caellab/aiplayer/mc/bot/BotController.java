@@ -29,6 +29,7 @@ import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.NeutralMob;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.monster.Creeper;
 import net.minecraft.world.entity.monster.Enemy;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.food.FoodProperties;
@@ -41,8 +42,12 @@ import net.minecraft.world.item.crafting.Ingredient;
 import net.minecraft.world.item.crafting.PlacementInfo;
 import net.minecraft.world.item.crafting.RecipeHolder;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
@@ -66,6 +71,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * 再把位置广播出去。其他客户端看到的就是一个正常玩家。
  */
 public final class BotController {
+    private static final Logger LOGGER = LoggerFactory.getLogger("aiplayer");
     private static final int MAX_PATH_NODES = 6000;
     private static final int MAX_PATH_RADIUS = 48;
     /** 原版生存手长 4.5 格，平方后给 distanceToSqr 用。 */
@@ -75,6 +81,8 @@ public final class BotController {
     private static final int EAT_TICKS = 32;
     /** 一个计划最多多少步，防止模型写一屏把机器人锁死一整天。 */
     private static final int MAX_PLAN_STEPS = 32;
+    /** 反射层每 10 tick 看一次，不等模型。 */
+    private static final int REFLEX_INTERVAL = 10;
     private static final DateTimeFormatter CLOCK_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     /** 能交互的容器/工作台：扫描时要单独确认看不看得见。 */
     private static final Set<String> INTERACTIVE_BLOCKS = Set.of(
@@ -132,6 +140,11 @@ public final class BotController {
     private int reportedAtTick;
     private int lastDamageAlertTick = -1000;
     private int tickCount;
+    private long reflexAttackAt;
+    private long reflexFleeAt;
+    private long reflexEatAt;
+    private String reflexNote;
+    private int reflexNoteTick = -1000;
     private boolean closed;
 
     public BotController(MinecraftServer server, AiPlayerEntity bot) {
@@ -161,6 +174,7 @@ public final class BotController {
         tickMine();
         tickEat();
         tickPerception();
+        tickReflex();
     }
 
     public void shutdown() {
@@ -341,6 +355,167 @@ public final class BotController {
             case "outOfWorld" -> "掉出世界";
             default -> source.getMsgId();
         };
+    }
+
+    // ------------------------------------------------------------------
+    // 反射层：被打还手、血少退开、苦力怕贴脸就跑、饿了吃东西，不等模型
+    // ------------------------------------------------------------------
+
+    private void tickReflex() {
+        if (closed || tickCount % REFLEX_INTERVAL != 0 || !AiConfig.get().reflexes) {
+            return;
+        }
+        LivingEntity creeper = nearestCreeper(7.0);
+        LivingEntity threat = nearestEnemy(7.0);
+        float ratio = bot.getHealth() / Math.max(1f, bot.getMaxHealth());
+        boolean hungry = bot.getFoodData().getFoodLevel() <= 6;
+        boolean beingHunted = threat instanceof Mob mob && mob.getTarget() == bot
+                && bot.distanceToSqr(threat) <= 25;
+        boolean danger = creeper != null || beingHunted || ratio <= 0.4f;
+        boolean busy = busyAction();
+        // 平时不打断模型的长动作；但苦力怕贴脸、怪正在追、血太少时先保命
+        if (busy && !danger) {
+            return;
+        }
+        if (busy) {
+            // 正在跑就别每 10 tick 自己打断自己，反而跑不远
+            if (moving && tickCount - reflexFleeAt < 80) {
+                return;
+            }
+            stop();
+            noteReflex("有危险，先停下手上的活");
+        }
+        // 苦力怕优先级最高：哪怕旁边还有别的怪，也先拉开距离；不跑就等着被炸死
+        if (creeper != null) {
+            double creeperDistance = Math.sqrt(bot.distanceToSqr(creeper));
+            if (tickCount - reflexFleeAt > 40) {
+                boolean fled = fleeFrom(creeper, 12);
+                LOGGER.info("反射：苦力怕距离 {} 格，逃跑{}",
+                        String.format(java.util.Locale.ROOT, "%.1f", creeperDistance),
+                        fled ? "开始" : "失败（找不到路）");
+                if (fled) {
+                    reflexFleeAt = tickCount;
+                    noteReflex("苦力怕贴脸，先跑开");
+                }
+            }
+            return;
+        }
+        if (threat == null) {
+            tryReflexEat(hungry, ratio);
+            return;
+        }
+        double distance = Math.sqrt(bot.distanceToSqr(threat));
+        boolean hunting = threat instanceof Mob mob && mob.getTarget() == bot;
+        if (hunting && distance <= 3.6 && tickCount - reflexAttackAt > 10
+                && bot.getAttackStrengthScale(0.5f) >= 0.9f) {
+            face(threat.getX(), threat.getEyeY(), threat.getZ());
+            bot.attack(threat);
+            bot.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, true);
+            broadcastPosition();
+            reflexAttackAt = tickCount;
+            noteReflex("被 " + shortType(threat.getType()) + " 打了，还了一下手");
+            return;
+        }
+        if (ratio <= 0.3f && tickCount - reflexFleeAt > 60) {
+            if (fleeFrom(threat)) {
+                reflexFleeAt = tickCount;
+                noteReflex("血太少了，先退开");
+            }
+            return;
+        }
+        tryReflexEat(hungry, ratio);
+    }
+
+    private void tryReflexEat(boolean hungry, float ratio) {
+        if ((hungry || ratio < 0.6f) && tickCount - reflexEatAt > 200 && hasFood()) {
+            reflexEatAt = tickCount;
+            eat().whenComplete((message, error) -> {
+                if (error == null && message != null && message.startsWith("吃了")) {
+                    noteReflex(message);
+                }
+            });
+        }
+    }
+
+    private boolean busyAction() {
+        return moving || mineFuture != null || collectFuture != null || eatFuture != null || planFuture != null;
+    }
+
+    private LivingEntity nearestCreeper(double radius) {
+        List<LivingEntity> creepers = bot.level().getEntitiesOfClass(LivingEntity.class,
+                bot.getBoundingBox().inflate(radius),
+                entity -> entity != bot && entity.isAlive() && entity instanceof Creeper
+                        && entity.distanceToSqr(bot) <= radius * radius);
+        creepers.sort(Comparator.comparingDouble(entity -> entity.distanceToSqr(bot)));
+        return creepers.isEmpty() ? null : creepers.get(0);
+    }
+
+    private LivingEntity nearestEnemy(double radius) {
+        List<LivingEntity> enemies = bot.level().getEntitiesOfClass(LivingEntity.class,
+                bot.getBoundingBox().inflate(radius),
+                entity -> entity != bot && entity.isAlive() && !entity.isSpectator() && entity instanceof Enemy);
+        enemies.sort(Comparator.comparingDouble(entity -> entity.distanceToSqr(bot)));
+        return enemies.isEmpty() ? null : enemies.get(0);
+    }
+
+    private boolean hasFood() {
+        Inventory inventory = bot.getInventory();
+        for (int i = 0; i < inventory.getContainerSize(); i++) {
+            ItemStack stack = inventory.getItem(i);
+            if (!stack.isEmpty() && stack.get(DataComponents.FOOD) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 朝远离威胁的方向退几步；找不到路就算了，别原地抽搐。 */
+    private boolean fleeFrom(LivingEntity threat) {
+        return fleeFrom(threat, 6);
+    }
+
+    private boolean fleeFrom(LivingEntity threat, int distance) {
+        BlockPos origin = bot.blockPosition();
+        double dx = bot.getX() - threat.getX();
+        double dz = bot.getZ() - threat.getZ();
+        double length = Math.sqrt(dx * dx + dz * dz);
+        if (length < 0.01) {
+            dx = 1;
+            dz = 0;
+            length = 1;
+        }
+        BlockPos far = origin.offset((int) Math.round(dx / length * distance), 0,
+                (int) Math.round(dz / length * distance));
+        List<BlockPos> candidates = new ArrayList<>();
+        for (int ddx = -3; ddx <= 3; ddx++) {
+            for (int ddz = -3; ddz <= 3; ddz++) {
+                for (int ddy = -2; ddy <= 2; ddy++) {
+                    BlockPos pos = far.offset(ddx, ddy, ddz);
+                    if (isWalkable(pos)) {
+                        candidates.add(pos);
+                    }
+                }
+            }
+        }
+        candidates.sort(Comparator.comparingDouble(pos -> pos.distSqr(far)));
+        for (int i = 0; i < Math.min(5, candidates.size()); i++) {
+            BlockPos pos = candidates.get(i);
+            if (findPath(origin, pos) != null) {
+                moveTo(pos.getX(), pos.getY(), pos.getZ());
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void noteReflex(String text) {
+        if (text == null || text.isBlank()) {
+            return;
+        }
+        reflexNote = text.length() > 80 ? text.substring(0, 80) + "…" : text;
+        reflexNoteTick = tickCount;
+        LOGGER.info("反射：{}", reflexNote);
+        Timeline.get().record("reflex", reflexNote);
     }
 
     // ------------------------------------------------------------------
@@ -2538,6 +2713,9 @@ public final class BotController {
         String damage = damageReport();
         if (!damage.isEmpty()) {
             sb.append("\n").append(damage);
+        }
+        if (reflexNote != null && tickCount - reflexNoteTick < 200) {
+            sb.append("\n刚才自己做的：").append(reflexNote);
         }
         sb.append(recentAlerts());
         if (AiConfig.get().statusInventory) {

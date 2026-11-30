@@ -10,6 +10,8 @@ import com.caellab.aiplayer.tools.ToolSpec;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -27,6 +29,7 @@ import java.util.regex.Pattern;
  * 全程异步，工具执行由 AgentHost 切回游戏线程。
  */
 public final class AiAgent {
+    private static final Logger LOGGER = LoggerFactory.getLogger("aiplayer");
     /** 工具结果里带这张图时，Agent 会把 base64 抽出来作为单独的图片消息附给模型。 */
     public static final String IMAGE_MARKER = "@@IMAGE@@";
     /** 同一批工具之间至少隔这么多 tick，不然一堆动作会挤在同一个游戏 tick 里跑完。 */
@@ -228,6 +231,11 @@ public final class AiAgent {
         return busy;
     }
 
+    /** 玩家有话说、还没轮到它回：自主行动先让位。 */
+    public boolean isPlayerWaiting() {
+        return playerWaiting;
+    }
+
     private void startTurn(String text) {
         List<String> events;
         synchronized (pendingEvents) {
@@ -308,7 +316,13 @@ public final class AiAgent {
             snapshot = List.copyOf(history);
         }
 
+        long startedAt = System.currentTimeMillis();
         llm.chat(prompt, snapshot, tools, thinkingFor(round)).whenComplete((response, error) -> {
+            long elapsed = System.currentTimeMillis() - startedAt;
+            if (elapsed > 8000) {
+                LOGGER.warn("模型响应慢：{} ms（第 {} 轮，{} 个工具，{} 字上下文）",
+                        elapsed, round, tools.size(), prompt.length());
+            }
             if (error != null) {
                 finish("模型请求失败：" + rootMessage(error), true);
                 return;
@@ -676,7 +690,8 @@ public final class AiAgent {
     }
 
     /**
-     * 该不该开思考：auto 模式下第一轮（要规划）开，后面执行阶段不开（省时间），聊天也不开。
+     * 该不该开思考：auto 模式下只有玩家直接下指令的第一轮思考（要规划），
+     * 自主行动、任务续跑、聊天、感知都不思考——先动起来、先回话，比想半天重要。
      * thinking 配成 on/off 就一律照配置来。
      */
     private Boolean thinkingFor(int round) {
@@ -692,7 +707,7 @@ public final class AiAgent {
         if ("off".equals(mode)) {
             return Boolean.FALSE;
         }
-        if (turnQuick) {
+        if (turnQuick || turnYielding) {
             return Boolean.FALSE;
         }
         return round == 0;

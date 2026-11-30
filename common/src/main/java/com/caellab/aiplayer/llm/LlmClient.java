@@ -64,7 +64,7 @@ public final class LlmClient {
 
         HttpRequest.Builder builder = HttpRequest.newBuilder()
                 .uri(URI.create(endpoint(cfg)))
-                .timeout(Duration.ofSeconds(180))
+                .timeout(Duration.ofSeconds(Math.max(20, Math.min(300, cfg.requestTimeoutSeconds))))
                 .header("Content-Type", "application/json; charset=utf-8")
                 .header("User-Agent", "aiplayer/0.1")
                 .POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8));

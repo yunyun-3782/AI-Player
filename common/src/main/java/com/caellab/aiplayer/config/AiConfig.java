@@ -34,6 +34,8 @@ public final class AiConfig {
     public Map<String, String> keys = new LinkedHashMap<>();
     public double temperature = 0.7;
     public int maxTokens = 4096;
+    /** 一次模型请求最多等多久（秒）。到点就报错让位，别让聊天一直排队。 */
+    public int requestTimeoutSeconds = 90;
     /** 一轮对话最多调用多少次工具。复杂建造/采集任务会用到很多步，太小会一直“做太久了”。 */
     public int maxToolRounds = 40;
     /** 一个长期任务最多自动续跑多少分钟，到点才真正歇下来。 */
@@ -61,6 +63,8 @@ public final class AiConfig {
     public boolean invulnerable = false;
     /** 自主行动：没人说话时也自己看看世界、做点安全的小事。 */
     public boolean autonomy = true;
+    /** 反射层：被打了还手、血太少退开、苦力怕贴脸就跑、饿了吃东西，这些不问模型直接做。 */
+    public boolean reflexes = true;
     public int autonomyIntervalSeconds = 20;
     /** 周围感知：怪靠近、玩家挨打/走动时主动告诉 AI，不用玩家自己报坐标。 */
     public boolean perception = true;
@@ -166,6 +170,8 @@ public final class AiConfig {
             reasoningEffort = "high";
         }
         if (maxTokens < 256) maxTokens = 4096;
+        if (requestTimeoutSeconds < 20) requestTimeoutSeconds = 90;
+        if (requestTimeoutSeconds > 300) requestTimeoutSeconds = 300;
         // 16 是旧默认值；老配置里的 16 多半是没改过，顺手抬到新默认
         if (maxToolRounds == 16) maxToolRounds = 40;
         if (maxToolRounds < 1) maxToolRounds = 40;
