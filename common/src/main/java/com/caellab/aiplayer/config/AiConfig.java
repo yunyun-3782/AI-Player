@@ -47,6 +47,8 @@ public final class AiConfig {
     public boolean invulnerable = false;
     /** 自主行动：没人说话时也自己看看世界、做点安全的小事。 */
     public boolean autonomy = true;
+    /** 反射层：被打了还手、血太少退开、饿了吃东西，这些不问模型直接做。 */
+    public boolean reflexes = true;
     public int autonomyIntervalSeconds = 20;
     public Bridge bridge = new Bridge();
 

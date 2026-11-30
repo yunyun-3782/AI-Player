@@ -87,6 +87,14 @@ public final class BotController {
     private int tickCount;
     private boolean closed;
 
+    /** 反射层：不用问模型就该做的事（被打了还手、快死了跑、饿了吃）。 */
+    private static final int REFLEX_INTERVAL = 10;
+    private long reflexAttackAt;
+    private long reflexFleeAt;
+    private long reflexEatAt;
+    private String reflexNote;
+    private int reflexNoteTick = -1000;
+
     public BotController(MinecraftServer server, AiPlayerEntity bot) {
         this.server = server;
         this.bot = bot;
@@ -109,6 +117,7 @@ public final class BotController {
         tickMove();
         tickMine();
         tickEat();
+        tickReflex();
     }
 
     public void shutdown() {
@@ -1010,6 +1019,123 @@ public final class BotController {
         eatTicks = 0;
     }
 
+    // ------------------------------------------------------------------
+    // 反射层：这些事不问模型
+    // ------------------------------------------------------------------
+
+    /**
+     * 待机时自己做的判断：被打了还手、血太少退开、饿了吃东西。
+     * 只在手上没活的时候动，不打断模型正在做的计划；做完记一笔，下一轮状态里模型能看见。
+     */
+    private void tickReflex() {
+        if (closed || tickCount % REFLEX_INTERVAL != 0 || !com.caellab.aiplayer.config.AiConfig.get().reflexes) {
+            return;
+        }
+        if (moving || mineFuture != null || collectFuture != null || eatFuture != null) {
+            return;
+        }
+        boolean hungry = bot.getFoodData().getFoodLevel() <= 6;
+        LivingEntity threat = nearestEnemy(6.0);
+        if (threat == null) {
+            if (hungry && tickCount - reflexEatAt > 200 && hasFood()) {
+                reflexEatAt = tickCount;
+                eat().whenComplete((message, error) -> {
+                    if (error == null && message != null && message.startsWith("吃了")) {
+                        noteReflex(message);
+                    }
+                });
+            }
+            return;
+        }
+        double distance = Math.sqrt(threat.distanceToSqr(bot));
+        boolean hunting = threat instanceof Mob mob && mob.getTarget() == bot;
+        float ratio = bot.getHealth() / bot.getMaxHealth();
+        if (hunting && distance <= 3.6 && bot.getAttackStrengthScale(0.5f) >= 0.9f) {
+            face(threat.getX(), threat.getEyeY(), threat.getZ());
+            bot.attack(threat);
+            bot.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, true);
+            broadcastPosition();
+            noteReflex("被 " + shortType(threat.getType()) + " 打了，还了一下手");
+            return;
+        }
+        if (ratio <= 0.3f && tickCount - reflexFleeAt > 60) {
+            if (fleeFrom(threat)) {
+                reflexFleeAt = tickCount;
+                noteReflex("血太少了，先退开");
+            }
+            return;
+        }
+        if ((ratio < 0.6f || hungry) && tickCount - reflexEatAt > 200 && hasFood()) {
+            reflexEatAt = tickCount;
+            eat().whenComplete((message, error) -> {
+                if (error == null && message != null && message.startsWith("吃了")) {
+                    noteReflex(message);
+                }
+            });
+        }
+    }
+
+    private LivingEntity nearestEnemy(double radius) {
+        List<LivingEntity> enemies = bot.level().getEntitiesOfClass(LivingEntity.class,
+                bot.getBoundingBox().inflate(radius),
+                entity -> entity != bot && entity.isAlive() && !entity.isSpectator() && entity instanceof Enemy);
+        enemies.sort(Comparator.comparingDouble(entity -> entity.distanceToSqr(bot)));
+        return enemies.isEmpty() ? null : enemies.get(0);
+    }
+
+    private boolean hasFood() {
+        Inventory inventory = bot.getInventory();
+        for (int i = 0; i < inventory.getContainerSize(); i++) {
+            ItemStack stack = inventory.getItem(i);
+            if (!stack.isEmpty() && stack.get(DataComponents.FOOD) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 朝远离威胁的方向退几步；找不到路就算了，别原地抽搐。 */
+    private boolean fleeFrom(LivingEntity threat) {
+        BlockPos origin = bot.blockPosition();
+        double dx = bot.getX() - threat.getX();
+        double dz = bot.getZ() - threat.getZ();
+        double length = Math.sqrt(dx * dx + dz * dz);
+        if (length < 0.01) {
+            dx = 1;
+            dz = 0;
+            length = 1;
+        }
+        BlockPos far = origin.offset((int) Math.round(dx / length * 6), 0, (int) Math.round(dz / length * 6));
+        List<BlockPos> candidates = new ArrayList<>();
+        for (int ddx = -3; ddx <= 3; ddx++) {
+            for (int ddz = -3; ddz <= 3; ddz++) {
+                for (int ddy = -2; ddy <= 2; ddy++) {
+                    BlockPos pos = far.offset(ddx, ddy, ddz);
+                    if (isWalkable(pos)) {
+                        candidates.add(pos);
+                    }
+                }
+            }
+        }
+        candidates.sort(Comparator.comparingDouble(pos -> pos.distSqr(far)));
+        for (int i = 0; i < Math.min(5, candidates.size()); i++) {
+            BlockPos pos = candidates.get(i);
+            if (findPath(origin, pos) != null) {
+                moveTo(pos.getX(), pos.getY(), pos.getZ());
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void noteReflex(String text) {
+        if (text == null || text.isBlank()) {
+            return;
+        }
+        reflexNote = text;
+        reflexNoteTick = tickCount;
+    }
+
     /** 用主手物品（弓、药水、桶、打火石等），走原版使用逻辑。 */
     public String useItem() {
         if (closed) {
@@ -1218,6 +1344,9 @@ public final class BotController {
         }
         sb.append("，附近玩家：").append(nearby.isEmpty() ? "无" : String.join("、", nearby));
         sb.append("\n").append(nearbySummary());
+        if (reflexNote != null && tickCount - reflexNoteTick < 200) {
+            sb.append("\n刚才自己做的：").append(reflexNote);
+        }
         return sb.toString();
     }
 
