@@ -8,11 +8,13 @@ import net.minecraft.world.item.component.SwingAnimation;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.protocol.game.ClientboundBlockDestructionPacket;
 import net.minecraft.network.protocol.game.ClientboundEntityPositionSyncPacket;
+import net.minecraft.network.protocol.game.ClientboundRotateHeadPacket;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
@@ -48,8 +50,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
- * 假玩家的“手和脚”。由于没有客户端物理，移动用逐 tick 推移 + 广播传送包，
- * 视觉上就是正常走路（客户端对玩家位置有插值）。
+ * 假玩家的“手和脚”。移动靠给 ServerPlayer 喂方向输入，让原版物理自己走（重力、摩擦、跳跃、击退都是真的），
+ * 再把位置广播出去。其他客户端看到的就是一个正常玩家。
  */
 public final class BotController {
     private static final int MAX_PATH_NODES = 6000;
@@ -79,8 +81,12 @@ public final class BotController {
     private List<BlockPos> path = List.of();
     private int pathIndex;
     private int moveTicks;
-    private int moveBroadcast;
     private BlockPos moveGoal;
+    /** 上次广播出去的位置/朝向；走、跳、被击退、下落这些物理位移都靠它同步给其他玩家。 */
+    private double syncX = Double.NaN;
+    private double syncY;
+    private double syncZ;
+    private float syncYaw;
     private CompletableFuture<String> moveFuture;
     /** 有 path 在走。可能没有 moveFuture（挖矿前的自动靠近）。 */
     private boolean moving;
@@ -159,14 +165,16 @@ public final class BotController {
         if (eatFuture != null) {
             finishEat("AI 玩家已移除");
         }
-        for (WaitTask task : waits) {
-            task.future.completeExceptionally(new IllegalStateException("AI 玩家已移除"));
-        }
+        List<WaitTask> pendingWaits = new ArrayList<>(waits);
         waits.clear();
-        for (DelayTask task : delays) {
+        for (WaitTask task : pendingWaits) {
             task.future.completeExceptionally(new IllegalStateException("AI 玩家已移除"));
         }
+        List<DelayTask> pendingDelays = new ArrayList<>(delays);
         delays.clear();
+        for (DelayTask task : pendingDelays) {
+            task.future.completeExceptionally(new IllegalStateException("AI 玩家已移除"));
+        }
     }
 
     /** 让 Agent 在两次动作之间等几个 tick，避免同一个 tick 里连着干好几件事。 */
@@ -348,7 +356,6 @@ public final class BotController {
         lastNodeIndex = -1;
         stuckTicks = 0;
         moveTicks = 0;
-        moveBroadcast = 0;
         moveGoal = goal;
         moving = true;
         moveFuture = new CompletableFuture<>();
@@ -356,7 +363,12 @@ public final class BotController {
     }
 
     private void tickMove() {
+        // 方向输入每 tick 都要重置：不给输入就是站着，给了 zza 才是往前走
+        bot.xxa = 0f;
+        bot.zza = 0f;
         if (!moving) {
+            bot.setSprinting(false);
+            syncIfMoved();
             return;
         }
         moveTicks++;
@@ -393,28 +405,34 @@ public final class BotController {
         double dx = tx - bot.getX();
         double dz = tz - bot.getZ();
         double distance = Math.sqrt(dx * dx + dz * dz);
-        if (distance < 0.3 && Math.abs(bot.getY() - ty) < 0.9) {
+        if (distance < 0.55 && Math.abs(bot.getY() - ty) < 1.6) {
             pathIndex++;
+            syncIfMoved();
             return;
         }
-        double step = Math.min(0.26, distance);
-        double nx = distance < 0.001 ? bot.getX() : bot.getX() + dx / distance * step;
-        double nz = distance < 0.001 ? bot.getZ() : bot.getZ() + dz / distance * step;
-        float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
-        double fromY = bot.getY();
-        bot.setPos(nx, ty, nz);
+        // 每 tick 最多转 30°；方向差太多就先原地转，斜着走容易掉沟里
+        float targetYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        float yaw = turnTowards(bot.getYRot(), targetYaw, 30f);
         bot.setYRot(yaw);
         bot.setYHeadRot(yaw);
-        bot.setDeltaMovement(Vec3.ZERO);
-        bot.resetFallDistance();
-        // 没有客户端物理，摔落伤害得自己算：超过 3 格的部分才掉血
-        double drop = fromY - ty;
-        if (drop > 3.0) {
-            bot.hurt(bot.damageSources().fall(), (float) Math.floor(drop - 3.0));
+        if (Math.abs(Mth.wrapDegrees(targetYaw - yaw)) < 60f) {
+            // 离得远就全速，快到了就收着点，免得冲过路点
+            bot.zza = distance > 1.2 ? 1f : (float) Math.max(0.3, distance);
+            bot.setSprinting(distance > 2.5);
+            // 上一格台阶，或者前面被挡住，就跳一下
+            if (bot.onGround() && (ty - bot.getY() > 0.55 || (bot.horizontalCollision && distance > 0.8))) {
+                bot.jumpFromGround();
+            }
+        } else {
+            bot.setSprinting(false);
         }
-        if (++moveBroadcast % 2 == 0) {
-            broadcastPosition();
-        }
+        syncIfMoved();
+    }
+
+    /** 朝目标角度转，单 tick 最多转 maxStep 度。 */
+    private static float turnTowards(float current, float target, float maxStep) {
+        float diff = Mth.wrapDegrees(target - current);
+        return current + Mth.clamp(diff, -maxStep, maxStep);
     }
 
     private void cancelMove(String reason) {
@@ -875,7 +893,6 @@ public final class BotController {
             lastNodeIndex = -1;
             stuckTicks = 0;
             moveTicks = 0;
-            moveBroadcast = 0;
             moveGoal = stand;
             moving = true;
             pendingMinePos = target;
@@ -1211,24 +1228,37 @@ public final class BotController {
     }
 
     private void tickWaits() {
-        if (!waits.isEmpty()) {
-            Iterator<WaitTask> iterator = waits.iterator();
-            while (iterator.hasNext()) {
-                WaitTask task = iterator.next();
-                if (tickCount >= task.deadline) {
-                    task.future.complete("等了 " + task.ticks + " tick");
-                    iterator.remove();
+        // 先摘出到期任务再 complete：complete 会同步跑回调，回调里可能再调 delay()/waitTicks() 往列表里加东西
+        List<WaitTask> dueWaits = null;
+        for (Iterator<WaitTask> iterator = waits.iterator(); iterator.hasNext(); ) {
+            WaitTask task = iterator.next();
+            if (tickCount >= task.deadline) {
+                if (dueWaits == null) {
+                    dueWaits = new ArrayList<>();
                 }
+                dueWaits.add(task);
+                iterator.remove();
             }
         }
-        if (!delays.isEmpty()) {
-            Iterator<DelayTask> iterator = delays.iterator();
-            while (iterator.hasNext()) {
-                DelayTask task = iterator.next();
-                if (tickCount >= task.deadline) {
-                    task.future.complete(null);
-                    iterator.remove();
+        if (dueWaits != null) {
+            for (WaitTask task : dueWaits) {
+                task.future.complete("等了 " + task.ticks + " tick");
+            }
+        }
+        List<DelayTask> dueDelays = null;
+        for (Iterator<DelayTask> iterator = delays.iterator(); iterator.hasNext(); ) {
+            DelayTask task = iterator.next();
+            if (tickCount >= task.deadline) {
+                if (dueDelays == null) {
+                    dueDelays = new ArrayList<>();
                 }
+                dueDelays.add(task);
+                iterator.remove();
+            }
+        }
+        if (dueDelays != null) {
+            for (DelayTask task : dueDelays) {
+                task.future.complete(null);
             }
         }
     }
@@ -1783,8 +1813,26 @@ public final class BotController {
         bot.setXRot(pitch);
     }
 
+    /** 物理挪动了（走路、跳跃、击退、下落）才发位置包，站着别刷包。 */
+    private void syncIfMoved() {
+        double dx = bot.getX() - syncX;
+        double dy = bot.getY() - syncY;
+        double dz = bot.getZ() - syncZ;
+        boolean moved = Double.isNaN(syncX) || dx * dx + dy * dy + dz * dz > 1.0e-4
+                || Math.abs(Mth.wrapDegrees(bot.getYRot() - syncYaw)) > 2f;
+        if (moved) {
+            broadcastPosition();
+        }
+    }
+
     private void broadcastPosition() {
+        syncX = bot.getX();
+        syncY = bot.getY();
+        syncZ = bot.getZ();
+        syncYaw = bot.getYRot();
         server.getPlayerList().broadcastAll(ClientboundEntityPositionSyncPacket.of(bot));
+        server.getPlayerList().broadcastAll(
+                new ClientboundRotateHeadPacket(bot, (byte) (bot.getYHeadRot() * 256f / 360f)));
     }
 
     private ItemStack findItem(String item) {
