@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "aiplayer",
+  "version": "${version}",
+  "name": "AI Player",
+  "description": "Minecraft 里的 AI 玩家：内置大模型，也能让外部 Agent 接管。",
+  "authors": [
+    "CaelLab"
+  ],
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "com.caellab.aiplayer.mc.AiPlayerMod"
+    ],
+    "client": [
+      "com.caellab.aiplayer.mc.client.AiPlayerClient"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "fabric-api": ">=0.92.0",
+    "minecraft": "1.20.1",
+    "java": ">=17"
+  }
+}
