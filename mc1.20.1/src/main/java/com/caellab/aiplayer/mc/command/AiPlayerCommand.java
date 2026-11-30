@@ -136,6 +136,53 @@ public final class AiPlayerCommand {
                                     say(context.getSource(), "自主行动已关闭");
                                     return 1;
                                 })))
+                        .then(Commands.literal("invulnerable")
+                                .requires(AiPlayerCommand::canUse)
+                                .executes(context -> {
+                                    AiConfig config = AiConfig.get();
+                                    String live = AiPlayerMod.BOT == null ? "还没有 AI 玩家"
+                                            : AiPlayerMod.BOT.isInvulnerable() ? "当前实体：无敌" : "当前实体：会受伤";
+                                    say(context.getSource(), "无敌：" + (config.invulnerable ? "开" : "关") + "，" + live
+                                            + "。用 /aiplayer invulnerable on|off 切换");
+                                    return 1;
+                                })
+                                .then(Commands.literal("on").executes(context -> {
+                                    say(context.getSource(), AiPlayerMod.setInvulnerable(true));
+                                    return 1;
+                                }))
+                                .then(Commands.literal("off").executes(context -> {
+                                    say(context.getSource(), AiPlayerMod.setInvulnerable(false));
+                                    return 1;
+                                })))
+                        .then(Commands.literal("thinking")
+                                .requires(AiPlayerCommand::canUse)
+                                .executes(context -> {
+                                    AiConfig config = AiConfig.get();
+                                    say(context.getSource(), "思考模式：" + config.thinking + "（强度 " + config.reasoningEffort
+                                            + "）。auto = 只有第一轮规划思考，on = 每轮都想，off = 全关（最快）");
+                                    return 1;
+                                })
+                                .then(Commands.literal("auto").executes(context -> {
+                                    AiConfig config = AiConfig.get();
+                                    config.thinking = "auto";
+                                    config.save();
+                                    say(context.getSource(), "思考模式：auto（第一轮思考，执行和聊天不思考）");
+                                    return 1;
+                                }))
+                                .then(Commands.literal("on").executes(context -> {
+                                    AiConfig config = AiConfig.get();
+                                    config.thinking = "on";
+                                    config.save();
+                                    say(context.getSource(), "思考模式：on（每轮都思考，最慢但最不容易犯傻）");
+                                    return 1;
+                                }))
+                                .then(Commands.literal("off").executes(context -> {
+                                    AiConfig config = AiConfig.get();
+                                    config.thinking = "off";
+                                    config.save();
+                                    say(context.getSource(), "思考模式：off（不想了，最快）");
+                                    return 1;
+                                })))
                         .then(Commands.literal("key")
                                 .requires(AiPlayerCommand::canUse)
                                 .then(Commands.argument("key", StringArgumentType.greedyString())
@@ -285,6 +332,8 @@ public final class AiPlayerCommand {
         say(source, "vision [on|off] — 图片输入开关；切换预设模型时会自动同步");
         say(source, "status — 查看模型、Bot、外部通道状态");
         say(source, "autonomy on|off — 自主行动开关");
+        say(source, "invulnerable on|off — 无敌开关，改完立即生效（被打死会 5 秒后重生成）");
+        say(source, "thinking [auto|on|off] — 思考模式；auto 只在第一轮规划时思考，off 最快，on 最稳");
         say(source, "provider [id] — 列出/切换供应商预设（DeepSeek、OpenAI、Anthropic、Gemini、Kimi、GLM、千问、xAI、Mistral、Groq、硅基流动、OpenRouter）");
         say(source, "model [id] — 列出当前供应商的预设模型，或直接换模型");
         say(source, "key <Key> / baseurl <URL> — 设置 Key / 自定义地址");
@@ -292,7 +341,7 @@ public final class AiPlayerCommand {
         say(source, "权限：单人/局域网所有命令可用；专用服务器需要 OP");
         say(source, "外部接入：POST /ask {text}、POST /mcp（MCP）、GET /tools、POST /call、WS /ws");
         say(source, "可用能力：截图、移动、挖掘、放置、攻击、背包、装备、进食、丢弃、使用物品、观察实体、idle 休眠…");
-        say(source, "配置文件 config/aiplayer.json：autoSpawn / invulnerable / autonomy / vision / systemPrompt / botName");
+        say(source, "配置文件 config/aiplayer.json：autoSpawn / invulnerable / autonomy / thinking / vision / systemPrompt / botName");
     }
 
     private static void say(CommandSourceStack source, String message) {

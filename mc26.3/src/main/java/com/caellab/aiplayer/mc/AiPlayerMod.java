@@ -380,6 +380,19 @@ public final class AiPlayerMod implements ModInitializer {
         return "已移除 AI 玩家";
     }
 
+    /** 运行中直接改无敌，玩家不用去翻配置文件。 */
+    public static String setInvulnerable(boolean value) {
+        AiConfig config = AiConfig.get();
+        config.invulnerable = value;
+        config.save();
+        AiPlayerEntity bot = BOT;
+        boolean live = bot != null && !bot.isRemoved();
+        if (live) {
+            bot.setPermanentlyInvulnerable(value);
+        }
+        return "无敌已" + (value ? "开启" : "关闭") + (live ? "，立即生效" : "（还没有 AI 玩家，下次生成生效）");
+    }
+
     public static void ask(String text) {
         AiAgent agent = AGENT;
         if (agent == null) {
