@@ -34,6 +34,12 @@ public final class AiAgent {
     private static final int TOOL_RESULT_LIMIT = 1200;
     /** 历史总字数预算，超了就从最老的整段对话开始丢。 */
     private static final int HISTORY_CHAR_BUDGET = 20000;
+    /** 一个任务最多自动接着做多少轮，防止模型自己把自己锁死在死循环里。 */
+    private static final int MAX_TASK_CONTINUES = 12;
+    /** 一个任务最多持续多久（毫秒），超了就收尾等玩家。 */
+    private static final long TASK_MAX_MILLIS = 10 * 60 * 1000L;
+    /** 两次自动续跑之间歇多久（tick），给玩家插话的机会。 */
+    private static final int TASK_CONTINUE_TICKS = 60;
     /** 模型漏在正文里的 <||DSML||>parameter 标记。 */
     private static final Pattern PARAM_PATTERN = Pattern.compile("parameter\\s+name=\"([^\"]+)\"[^>]*>([^<]*)");
 
@@ -49,8 +55,17 @@ public final class AiAgent {
     private volatile int turnMaxRounds = 16;
     private volatile boolean turnYielding;
     private volatile boolean turnQuick;
+    /** 感知轮次：不主动发言，只让模型决定要不要动/说话。 */
+    private volatile boolean turnSilent;
     private volatile boolean yieldRequested;
+    /** 有玩家消息在等：这期间别启动任务续跑，免得聊天又被顶到 16 轮之后。 */
+    private volatile boolean playerWaiting;
     private boolean busy;
+
+    /** 当前长期目标。玩家给的任务、模型自己 set_task 的目标都记在这，没做完就自动接着做。 */
+    private volatile String task;
+    private volatile long taskSince;
+    private volatile int taskContinues;
 
     public AiAgent(LlmClient llm, AgentHost host, Supplier<AiConfig> config) {
         this.llm = llm;
@@ -62,7 +77,8 @@ public final class AiAgent {
         if (text == null || text.isBlank()) {
             return;
         }
-        enqueue(text, null, true, config.get().maxToolRounds, false);
+        playerWaiting = false;
+        enqueue(text, null, true, config.get().maxToolRounds, false, false);
     }
 
     /** 自主行动：玩家一说话就让它提前收尾，别占着位置让聊天等半天。 */
@@ -70,12 +86,57 @@ public final class AiAgent {
         if (text == null || text.isBlank()) {
             return;
         }
-        enqueue(text, null, true, Math.max(1, maxRounds), true);
+        enqueue(text, null, true, Math.max(1, maxRounds), true, false);
+    }
+
+    /**
+     * 感知推送（有怪靠近、玩家受伤、刚挨打）：只给几步工具预算，且不自动发聊天栏，
+     * 模型该跑就跑、该打就打，想说话自己调 send_chat。
+     */
+    public void alert(String text, int maxRounds) {
+        if (text == null || text.isBlank()) {
+            return;
+        }
+        enqueue(text, null, false, Math.max(1, maxRounds), true, true);
     }
 
     /** 玩家在说话：当前的自主行动做完手上这一步就收尾。 */
     public void requestYield() {
+        playerWaiting = true;
         yieldRequested = true;
+    }
+
+    /** 记下一个长期目标，没完成就自动接着做。同一个目标重复记不会重置续跑预算。 */
+    public synchronized void setTask(String goal) {
+        if (goal == null || goal.isBlank()) {
+            return;
+        }
+        String text = goal.trim();
+        if (text.equals(task)) {
+            return;
+        }
+        task = text;
+        taskSince = System.currentTimeMillis();
+        taskContinues = 0;
+    }
+
+    /** 任务收尾：完成、失败、或者被别的目标替代。 */
+    public synchronized String finishTask(String result) {
+        String goal = task;
+        task = null;
+        taskContinues = 0;
+        if (goal == null) {
+            return "当前没有挂着的任务";
+        }
+        return "任务已结束：" + goal + (result == null || result.isBlank() ? "" : "（" + result + "）");
+    }
+
+    public boolean hasTask() {
+        return task != null;
+    }
+
+    public synchronized String taskLine() {
+        return task == null ? "" : "当前任务：" + task;
     }
 
     /**
@@ -86,7 +147,8 @@ public final class AiAgent {
         if (text == null || text.isBlank()) {
             return;
         }
-        enqueue(text, null, false, Math.min(4, Math.max(1, config.get().maxToolRounds)), false);
+        playerWaiting = false;
+        enqueue(text, null, false, Math.min(4, Math.max(1, config.get().maxToolRounds)), false, false);
     }
 
     /** 外部接口用：等这一轮说完，把回复文本返回。忙的时候直接拒绝，不排队。 */
@@ -100,16 +162,17 @@ public final class AiAgent {
             }
         }
         CompletableFuture<String> future = new CompletableFuture<>();
-        enqueue(text, future, true, config.get().maxToolRounds, false);
+        playerWaiting = false;
+        enqueue(text, future, true, config.get().maxToolRounds, false, false);
         return future;
     }
 
     private void enqueue(String text, CompletableFuture<String> reply, boolean autoReply, int maxRounds,
-                         boolean yielding) {
+                         boolean yielding, boolean silent) {
         synchronized (this) {
             if (busy) {
                 if (queue.size() < 3) {
-                    queue.add(new Turn(text, reply, autoReply, maxRounds, yielding));
+                    queue.add(new Turn(text, reply, autoReply, maxRounds, yielding, silent));
                 } else if (reply != null) {
                     reply.completeExceptionally(new IllegalStateException("排队太多了"));
                 }
@@ -121,6 +184,7 @@ public final class AiAgent {
             turnSentChat = false;
             turnMaxRounds = maxRounds;
             turnYielding = yielding;
+            turnSilent = silent;
             turnQuick = !autoReply;
             yieldRequested = false;
             turnRepeats.clear();
@@ -132,6 +196,8 @@ public final class AiAgent {
         history.clear();
         queue.clear();
         turnRepeats.clear();
+        task = null;
+        taskContinues = 0;
         if (turnReply != null) {
             turnReply.completeExceptionally(new IllegalStateException("AI 已重置"));
             turnReply = null;
@@ -139,7 +205,9 @@ public final class AiAgent {
         // 不把 busy 放掉的话，机器人死了重生之后 AI 会一直卡在“忙”上
         busy = false;
         turnYielding = false;
+        turnSilent = false;
         yieldRequested = false;
+        playerWaiting = false;
     }
 
     public synchronized boolean isBusy() {
@@ -374,11 +442,13 @@ public final class AiAgent {
         }
         boolean autoReply;
         boolean sentChat;
+        boolean silent;
         CompletableFuture<String> reply;
         Turn next;
         synchronized (this) {
             autoReply = turnAutoReply;
             sentChat = turnSentChat;
+            silent = turnSilent;
             reply = turnReply;
             turnReply = null;
             busy = false;
@@ -390,6 +460,7 @@ public final class AiAgent {
                 turnSentChat = false;
                 turnMaxRounds = next.maxRounds;
                 turnYielding = next.yielding;
+                turnSilent = next.silent;
                 turnQuick = !next.autoReply;
                 turnRepeats.clear();
             }
@@ -398,7 +469,10 @@ public final class AiAgent {
         // 仍然替它发出去。明确输出 [不回复] 才算选择沉默。
         boolean skip = text == null || text.isBlank()
                 || "[不回复]".equals(text.trim()) || "[skip]".equalsIgnoreCase(text.trim());
-        if (sentChat) {
+        if (silent) {
+            // 感知轮次：模型想说话得自己调 send_chat，避免每来一只怪就刷一句
+            autoReply = false;
+        } else if (sentChat) {
             autoReply = false;
         } else if (!autoReply && !skip) {
             autoReply = true;
@@ -411,7 +485,61 @@ public final class AiAgent {
         }
         if (next != null) {
             startTurn(next.text);
+        } else if (!error) {
+            // 任务没做完就接着做；这一轮是聊天还是感知都不影响，只要不是请求失败
+            scheduleTaskContinue();
         }
+    }
+
+    /**
+     * 任务还没收尾就隔一会儿把模型叫回来接着做。
+     * 玩家中途说话会插到前面（队列），任务不会被丢掉。
+     */
+    private void scheduleTaskContinue() {
+        synchronized (this) {
+            if (task == null || busy) {
+                return;
+            }
+        }
+        AiConfig cfg;
+        try {
+            cfg = config.get();
+        } catch (Throwable t) {
+            return;
+        }
+        if (!cfg.taskLoop) {
+            return;
+        }
+        host.delayTicks(TASK_CONTINUE_TICKS).whenComplete((ignored, error) -> {
+            if (error != null) {
+                return;
+            }
+            String goal;
+            synchronized (this) {
+                goal = task;
+                // 玩家正在等回复就先让位，这一轮结束后会重新排
+                if (goal == null || busy || playerWaiting) {
+                    return;
+                }
+            }
+            if (taskContinues >= MAX_TASK_CONTINUES || System.currentTimeMillis() - taskSince > TASK_MAX_MILLIS) {
+                synchronized (this) {
+                    task = null;
+                    taskContinues = 0;
+                }
+                replyOnGameThread("（「" + shortGoal(goal) + "」先做到这儿，要继续就再说一声）");
+                return;
+            }
+            taskContinues++;
+            enqueue("（接着做上一个任务，没有新指令）目标：" + goal
+                    + "\n直接做下一步，别问我、别停下来等，也别只说「卡住了」。"
+                    + "同一个办法失败两次就换一种：挖开挡路的方块、绕路、拆成小步、先放个方块垫脚。"
+                    + "真做不下去就用 finish_task 说明卡在哪。", null, true, cfg.maxToolRounds, true, false);
+        });
+    }
+
+    private static String shortGoal(String goal) {
+        return goal.length() > 40 ? goal.substring(0, 40) + "…" : goal;
     }
 
     /** 工具轮次到上限时，不再发那句突兀的“上限了”，关掉工具让模型自己收个尾。 */
@@ -477,13 +605,14 @@ public final class AiAgent {
         } catch (Throwable t) {
             state = "（读不到世界状态：" + rootMessage(t) + "）";
         }
+        String goal = taskLine();
         String custom = cfg.systemPrompt == null ? "" : cfg.systemPrompt.trim();
         if (!custom.isEmpty()) {
             String text = custom.replace("{bot}", cfg.botName).replace("{state}", state);
             if (!custom.contains("{state}")) {
                 text = text + "\n\n当前状态：\n" + state;
             }
-            return text;
+            return goal.isEmpty() ? text : text + "\n\n" + goal;
         }
         return """
                 你是 Minecraft 服务器里的 AI 玩家「%s」，和玩家一起玩。
@@ -492,27 +621,34 @@ public final class AiAgent {
                 规则：
                 1. 用简体中文、像普通玩家一样简短聊天，1~3 句，一次说完整，不要只发半句；不要 Markdown，不要客套话。
                 2. 没调用工具就不要声称自己走了、挖了、放了或打了；失败就如实说失败。
-                3. 当前状态里的时间、坐标、朝向、生命、护甲、附近活物每一步都会自动刷新；需要更细的信息用 get_status 或 scan_entities。
+                3. 当前状态每一步都会自动刷新：时间、坐标、朝向、生命、饱食度、附近活物、附近玩家坐标、伤害记录。
+                   需要更细的信息再用 get_status、scan_entities、get_recent_damage。
                 4. 只动玩家明确要求的东西，不要主动伤害玩家或破坏建筑。
                 5. 砍树、挖矿脉这种「同一种方块连着挖」用 collect_block，一次说清要几个；不要一格一格调 mine_block。
-                6. 多步任务（砍木头→走回来→放好、挖下去→铺地板）写成 run_plan 脚本一次交出去，本地会按顺序跑完；
-                   别一步一个工具地等，那样每个动作之间都要卡好几秒。
+                6. 多步任务（砍木头→走回来→放好、挖下去→铺地板）写成 run_plan 脚本一次交出去，本地会按顺序跑完。
                 7. 挖掘速度取决于主手工具，空手挖石头不掉东西；要石头先弄把镐。
                 8. 可以一次调用多个互不依赖的工具；有先后依赖时立刻按顺序继续，不要每步都停下来等人说话。
-                9. 想做长一点的事就连续调用工具，直到完成或失败；不要反复查同一个状态，不要只转头看。需要等方块/怪物变化时才用 wait，不要用 wait 拖时间。
-                10. 「附近」里标了「正打你」的敌对生物要先处理：血量低于一半或打不过就先跑开，吃饱了再回来。
-                11. 想休息时调用 idle（休眠）；玩家再找你说话会自动唤醒。
-                12. 截图很贵：只有确实需要看画面时才调用 capture_screenshot，30 秒内不要重复截；看不到图就根据工具文字判断。
-                13. 自主行动时先定一个具体小目标，连续做完再停，不要刷屏。
-                14. 玩家聊天监听时想主动说话可以用 send_chat，直接给最终回复也会发出去；不想回就只输出 [不回复]。
+                9. 要花几步才能做完的事，第一件事调用 set_task 把目标记下来；做完了再用 finish_task 收尾。
+                   任务没完成就继续做，不要停在半路等玩家催；同一个办法失败两次就换一种（挖开挡路方块、绕路、拆小步），
+                   不要只说「卡住了」就停下。
+                10. 血量少了先看状态里的「伤害记录」：谁打的、打掉多少、从哪来。打不过就先跑开或垫高，不要站着挨打。
+                11. 「附近」里标了「正打你」的敌对生物要先处理：血量低于一半或打不过就先跑开，吃饱了再回来。
+                12. 玩家坐标状态里就有，不要问玩家要；要找人按坐标过去，找不到就用 scan_entities 看方向。
+                13. 说「附近有箱子/工作台/熔炉」之前先确认真能看见：scan_blocks 会把看得见和看不见的分开列，
+                   被墙或地面挡住的看不见，不算。
+                14. idle 只在你确实没事可做、或玩家让你休息时用；有任务在身不要休眠。
+                15. 截图很贵：只有确实需要看画面时才调用 capture_screenshot，30 秒内不要重复截；看不到图就根据工具文字判断。
+                16. 自主行动时先定一个具体小目标，连续做完再停，不要刷屏。
+                17. 玩家聊天监听时想主动说话可以用 send_chat，直接给最终回复也会发出去；不想回就只输出 [不回复]。
+                18. 系统推来的「周围感知」不是玩家在跟你说话：该跑就跑、该打就打，不用回话；想提醒玩家再调 send_chat。
 
-                当前状态：
+                %s当前状态：
                 %s
-                """.formatted(cfg.botName, state);
+                """.formatted(cfg.botName, goal.isEmpty() ? "" : goal + "\n", state);
     }
 
     private record Turn(String text, CompletableFuture<String> reply, boolean autoReply, int maxRounds,
-                        boolean yielding) {
+                        boolean yielding, boolean silent) {
     }
 
     private void trimHistory() {

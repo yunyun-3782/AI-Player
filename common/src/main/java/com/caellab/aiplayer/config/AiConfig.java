@@ -55,6 +55,10 @@ public final class AiConfig {
     /** 自主行动：没人说话时也自己看看世界、做点安全的小事。 */
     public boolean autonomy = true;
     public int autonomyIntervalSeconds = 20;
+    /** 周围感知：怪靠近、玩家挨打/走动时主动告诉 AI，不用玩家自己报坐标。 */
+    public boolean perception = true;
+    /** 任务连续执行：多步任务没做完时自动接着做，不用玩家催。 */
+    public boolean taskLoop = true;
     public Bridge bridge = new Bridge();
 
     public static final class Bridge {

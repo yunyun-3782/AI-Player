@@ -1,5 +1,6 @@
 package com.caellab.aiplayer.mc.bot;
 
+import com.caellab.aiplayer.agent.AiAgent;
 import com.caellab.aiplayer.mc.AiPlayerMod;
 import com.caellab.aiplayer.tools.Tool;
 import com.caellab.aiplayer.tools.ToolRegistry;
@@ -23,10 +24,14 @@ public final class McTools {
     public static ToolRegistry create() {
         ToolRegistry registry = new ToolRegistry();
 
-        registry.register(tool("get_status", "查看 AI 玩家当前的现实时间、游戏时间、坐标、朝向、维度、生命、饱食度、主手物品和附近玩家。", true,
+        registry.register(tool("get_status", "查看 AI 玩家当前的现实时间、游戏时间、坐标、朝向、维度、生命、饱食度、主手物品、附近玩家坐标和伤害记录。", true,
                 schema(new JsonObject()), args -> done(statusText())));
 
-        registry.register(tool("scan_blocks", "扫描周围半径内的方块并统计数量，用来找矿、看周围环境。", true,
+        registry.register(tool("get_recent_damage", "查看最近受到的伤害：什么打掉的、掉了多少、攻击者现在在哪。血量掉了但状态里的记录不够细时用它。", true,
+                schema(props(prop("seconds", "整数，往回看多少秒，默认 60，最大 600"))),
+                args -> done(controller().damageLog().report(intArg(args, "seconds", 60)))));
+
+        registry.register(tool("scan_blocks", "扫描周围半径内的方块并统计数量，用来找矿、看周围环境。统计包含墙后和地下的方块，不等于看得见；容器/工作台会单独标出看得见的那几个。", true,
                 schema(props(
                         prop("radius", "整数，扫描半径，默认 8，最大 16"),
                         prop("block", "可选，只统计某一种方块，例如 minecraft:stone"))),
@@ -111,7 +116,15 @@ public final class McTools {
         registry.register(tool("use_item", "使用主手物品（弓、药水、桶、打火石等），走原版使用逻辑。", false,
                 schema(new JsonObject()), args -> done(controller().useItem())));
 
-        registry.register(tool("idle", "让自己休眠一段时间，期间不做自主行动；玩家再说话会自动唤醒。", false,
+        registry.register(tool("set_task", "把要做完的目标记下来。需要好几步的事开工前先调它；没完成时本地会自动接着催你做，不用玩家一遍遍催。", false,
+                schema(props(prop("goal", "一句话说清要做完什么，例如：砍 8 个木头带回玩家身边")), "goal"),
+                args -> done(setTask(strArg(args, "goal", "")))));
+
+        registry.register(tool("finish_task", "任务做完了或者确定做不下去时调它，清掉当前目标，避免一直自动续跑。", false,
+                schema(props(prop("result", "可选，一句话说明结果或卡在哪"))),
+                args -> done(finishTask(strArg(args, "result", "")))));
+
+        registry.register(tool("idle", "让自己休眠一段时间，期间不做自主行动；玩家再说话会自动唤醒。有任务在身不要用。", false,
                 schema(props(prop("minutes", "整数，休眠分钟数，默认 10，最大 120"))),
                 args -> done(idle(intArg(args, "minutes", 10)))));
 
@@ -151,8 +164,34 @@ public final class McTools {
 
     private static String idle(int minutes) {
         String stopped = controller().stop();
+        AiAgent agent = AiPlayerMod.AGENT;
+        if (agent != null && agent.hasTask()) {
+            // 休眠就不该继续跑任务，不然睡了还在自动续跑
+            agent.finishTask("转去休眠");
+        }
         AiPlayerMod.rest(minutes);
         return "好，休眠 " + Math.max(1, Math.min(120, minutes)) + " 分钟（" + stopped + "）";
+    }
+
+    /** 任务记在 Agent 里，跟具体机器人实体无关，重生也不会丢。 */
+    private static String setTask(String goal) {
+        AiAgent agent = AiPlayerMod.AGENT;
+        if (agent == null) {
+            return "AI 还没准备好";
+        }
+        if (goal == null || goal.isBlank()) {
+            return "目标不能是空的";
+        }
+        agent.setTask(goal);
+        return "已记下任务：" + goal + "（没完成会自动接着做，做完记得 finish_task）";
+    }
+
+    private static String finishTask(String result) {
+        AiAgent agent = AiPlayerMod.AGENT;
+        if (agent == null) {
+            return "AI 还没准备好";
+        }
+        return agent.finishTask(result);
     }
 
     private static String statusText() {
@@ -240,7 +279,7 @@ public final class McTools {
     /** 名字里带 radius/ticks/x/y/z 的参数按数字处理，其余按字符串。 */
     private static String typeOf(String name) {
         return switch (name) {
-            case "radius", "ticks", "count", "slot", "max_width" -> "integer";
+            case "radius", "ticks", "count", "slot", "max_width", "minutes", "seconds" -> "integer";
             case "x", "y", "z" -> "number";
             default -> "string";
         };

@@ -1,10 +1,12 @@
 package com.caellab.aiplayer.mc.bot;
 
+import com.caellab.aiplayer.mc.AiPlayerMod;
 import com.mojang.authlib.GameProfile;
 import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.phys.Vec3;
 
 import java.nio.charset.StandardCharsets;
@@ -42,6 +44,17 @@ public final class AiPlayerEntity extends ServerPlayer {
             this.serverLevel().getChunkSource().move(this);
         }
         super.tick();
+    }
+
+    @Override
+    public boolean hurt(DamageSource source, float amount) {
+        float before = this.getHealth();
+        boolean result = super.hurt(source, amount);
+        float after = this.getHealth();
+        if (after < before && this == AiPlayerMod.BOT) {
+            AiPlayerMod.onBotDamaged(source, before - after, after);
+        }
+        return result;
     }
 
     @Override

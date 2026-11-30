@@ -1,5 +1,6 @@
 package com.caellab.aiplayer.mc.bot;
 
+import com.caellab.aiplayer.agent.DamageLog;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.component.DataComponents;
@@ -13,6 +14,8 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.LivingEntity;
@@ -35,12 +38,14 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * 假玩家的“手和脚”。由于没有客户端物理，移动用逐 tick 推移 + 广播传送包，
@@ -57,6 +62,16 @@ public final class BotController {
     /** 一个计划最多多少步，防止模型写一屏把机器人锁死一整天。 */
     private static final int MAX_PLAN_STEPS = 32;
     private static final DateTimeFormatter CLOCK_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    /** 能交互的容器/工作台：扫描时要单独确认看不看得见。 */
+    private static final Set<String> INTERACTIVE_BLOCKS = Set.of(
+            "minecraft:chest", "minecraft:trapped_chest", "minecraft:barrel", "minecraft:ender_chest",
+            "minecraft:furnace", "minecraft:blast_furnace", "minecraft:smoker",
+            "minecraft:crafting_table", "minecraft:anvil", "minecraft:chipped_anvil", "minecraft:damaged_anvil",
+            "minecraft:enchanting_table", "minecraft:brewing_stand", "minecraft:beacon", "minecraft:grindstone",
+            "minecraft:stonecutter", "minecraft:loom", "minecraft:cartography_table", "minecraft:fletching_table",
+            "minecraft:smithing_table", "minecraft:lectern", "minecraft:hopper", "minecraft:dispenser",
+            "minecraft:dropper", "minecraft:jukebox", "minecraft:bell", "minecraft:campfire",
+            "minecraft:respawn_anchor", "minecraft:note_block");
 
     private final MinecraftServer server;
     private final AiPlayerEntity bot;
@@ -69,6 +84,9 @@ public final class BotController {
     private CompletableFuture<String> moveFuture;
     /** 有 path 在走。可能没有 moveFuture（挖矿前的自动靠近）。 */
     private boolean moving;
+    /** 卡住检测：路点序号长时间不变就重算路径。 */
+    private int lastNodeIndex = -1;
+    private int stuckTicks;
 
     private BlockPos minePos;
     private int mineTicks;
@@ -87,6 +105,14 @@ public final class BotController {
 
     private final List<WaitTask> waits = new ArrayList<>();
     private final List<DelayTask> delays = new ArrayList<>();
+    /** 最近挨的打，血量一掉就记。 */
+    private final DamageLog damageLog = new DamageLog();
+    private final McPerception perception = new McPerception();
+    /** 感知条目：状态里会带上，空闲时 AI 也会被叫醒处理。游戏线程写、模型线程读。 */
+    private final List<Alert> alerts = new CopyOnWriteArrayList<>();
+    private float reportedHealth = -1f;
+    private int reportedAtTick;
+    private int lastDamageAlertTick = -1000;
     private int tickCount;
     private boolean closed;
 
@@ -112,6 +138,7 @@ public final class BotController {
         tickMove();
         tickMine();
         tickEat();
+        tickPerception();
     }
 
     public void shutdown() {
@@ -153,6 +180,143 @@ public final class BotController {
     }
 
     // ------------------------------------------------------------------
+    // 伤害记录 / 周围感知
+    // ------------------------------------------------------------------
+
+    public DamageLog damageLog() {
+        return damageLog;
+    }
+
+    /** AiPlayerEntity 掉血时回调：记一条，顺手把「刚被谁打了」推进感知队列。 */
+    public void recordDamage(DamageSource source, float amount, float healthAfter) {
+        String cause = damageCause(source);
+        String attacker = attackerText(source);
+        damageLog.record(tickCount, amount, cause, attacker, healthAfter);
+        if (tickCount - lastDamageAlertTick >= 100) {
+            lastDamageAlertTick = tickCount;
+            StringBuilder text = new StringBuilder("你刚被").append(cause).append("打掉 ").append(fmt(amount))
+                    .append(" 点血（").append(fmt(healthAfter + amount)).append("→").append(fmt(healthAfter))
+                    .append("）");
+            if (!attacker.isEmpty()) {
+                text.append("，来源：").append(attacker);
+            }
+            pushAlert(text.toString());
+        }
+    }
+
+    private void tickPerception() {
+        // 两秒扫一次就够，每 tick 扫实体没必要
+        if (tickCount % 10 != 0) {
+            return;
+        }
+        for (String text : perception.tick(bot.level(), bot, tickCount)) {
+            pushAlert(text);
+        }
+    }
+
+    public void pushAlert(String text) {
+        alerts.add(new Alert(text, tickCount));
+        while (alerts.size() > 8) {
+            alerts.remove(0);
+        }
+    }
+
+    /** 还没交给 AI 的感知条目，太旧的自动作废。 */
+    public List<String> pendingAlerts() {
+        List<String> result = new ArrayList<>();
+        for (Alert alert : alerts) {
+            if (!alert.consumed && tickCount - alert.tick <= 20 * 20) {
+                result.add(alert.text);
+            }
+        }
+        return result;
+    }
+
+    public void markAlertsConsumed() {
+        for (Alert alert : alerts) {
+            alert.consumed = true;
+        }
+    }
+
+    /** 状态里带上最近 30 秒的感知，模型没被单独叫醒时也看得到；只留最新 4 条。 */
+    private String recentAlerts() {
+        List<String> recent = new ArrayList<>();
+        for (Alert alert : alerts) {
+            if (tickCount - alert.tick <= 20 * 30) {
+                recent.add(alert.text);
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = Math.max(0, recent.size() - 4); i < recent.size(); i++) {
+            sb.append("\n[感知] ").append(recent.get(i));
+        }
+        return sb.toString();
+    }
+
+    /** 血量比上次汇报少就附一份伤害报告，然后更新基准。 */
+    private synchronized String damageReport() {
+        float health = bot.getHealth();
+        if (reportedHealth < 0) {
+            reportedHealth = health;
+            reportedAtTick = tickCount;
+            return "";
+        }
+        float before = reportedHealth;
+        int from = reportedAtTick;
+        reportedHealth = health;
+        reportedAtTick = tickCount;
+        if (health >= before - 0.05f) {
+            return "";
+        }
+        return damageLog.summarySince(from, before, health);
+    }
+
+    private String attackerText(DamageSource source) {
+        Entity attacker = source.getEntity();
+        Entity direct = source.getDirectEntity();
+        Entity who = attacker != null ? attacker : direct;
+        if (who == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(who.getName().getString()).append("(")
+                .append(BuiltInRegistries.ENTITY_TYPE.getKey(who.getType()).toString()).append(") @ (")
+                .append(who.getBlockX()).append(", ").append(who.getBlockY()).append(", ").append(who.getBlockZ())
+                .append(")，距 ").append(fmt(Math.sqrt(who.distanceToSqr(bot)))).append(" 格");
+        if (attacker != null && direct != null && attacker != direct) {
+            sb.append("（").append(BuiltInRegistries.ENTITY_TYPE.getKey(direct.getType()).toString()).append("）");
+        }
+        return sb.toString();
+    }
+
+    private static String damageCause(DamageSource source) {
+        return switch (source.getMsgId()) {
+            case "mob" -> "生物攻击";
+            case "player" -> "玩家攻击";
+            case "arrow" -> "箭";
+            case "trident" -> "三叉戟";
+            case "fireball", "indirectMagic" -> "远程法术";
+            case "fall" -> "摔落";
+            case "lava" -> "岩浆";
+            case "inFire", "onFire" -> "着火";
+            case "drown" -> "溺水";
+            case "starve" -> "饥饿";
+            case "cactus" -> "仙人掌";
+            case "sweetBerryBush" -> "甜浆果丛";
+            case "explosion", "explosion.player" -> "爆炸";
+            case "lightningBolt" -> "闪电";
+            case "fallingBlock", "anvil" -> "掉落方块";
+            case "freeze" -> "冰冻";
+            case "magic" -> "药水";
+            case "wither" -> "凋零";
+            case "dragonBreath" -> "龙息";
+            case "thorns" -> "荆棘反伤";
+            case "sting" -> "蜜蜂";
+            case "outOfWorld" -> "掉出世界";
+            default -> source.getMsgId();
+        };
+    }
+
+    // ------------------------------------------------------------------
     // 移动
     // ------------------------------------------------------------------
 
@@ -169,12 +333,20 @@ public final class BotController {
             }
             goal = goal.above();
         }
+        double distance = Math.sqrt(bot.blockPosition().distSqr(goal));
+        if (distance > MAX_PATH_RADIUS) {
+            return failed("目标离你 " + fmt(distance) + " 格，太远了（一次寻路最多 " + MAX_PATH_RADIUS
+                    + " 格）；分几段走，或者换一个方向上的中间点");
+        }
         List<BlockPos> found = findPath(bot.blockPosition(), goal);
         if (found == null) {
-            return failed("找不到过去的路（被墙、水或陡坡挡住），换一个近一点的目标");
+            return failed("走不过去：" + blockHint(goal) + " 挡在路上。可以先用 collect_block 把挡路的方块挖开，"
+                    + "或者绕一圈、换一个更近的目标");
         }
         path = found;
         pathIndex = 0;
+        lastNodeIndex = -1;
+        stuckTicks = 0;
         moveTicks = 0;
         moveBroadcast = 0;
         moveGoal = goal;
@@ -191,6 +363,24 @@ public final class BotController {
         if (moveTicks > 20 * 60) {
             failMove("走了一分钟还没到，先停下");
             return;
+        }
+        // 半天没挪到下一个路点，多半是路被地形/方块卡住了：重算一条，实在没有就别硬走
+        if (pathIndex == lastNodeIndex) {
+            stuckTicks++;
+        } else {
+            lastNodeIndex = pathIndex;
+            stuckTicks = 0;
+        }
+        if (stuckTicks > 80) {
+            stuckTicks = 0;
+            List<BlockPos> again = findPath(bot.blockPosition(), moveGoal);
+            if (again == null) {
+                failMove("走不过去：" + blockHint(moveGoal) + " 挡住，绕不开");
+                return;
+            }
+            path = again;
+            pathIndex = 0;
+            lastNodeIndex = -1;
         }
         if (pathIndex >= path.size()) {
             completeMove("已到达 (" + moveGoal.getX() + ", " + moveGoal.getY() + ", " + moveGoal.getZ() + ")");
@@ -243,6 +433,8 @@ public final class BotController {
         moving = false;
         path = List.of();
         pathIndex = 0;
+        lastNodeIndex = -1;
+        stuckTicks = 0;
     }
 
     private void completeMove(String message) {
@@ -393,6 +585,34 @@ public final class BotController {
 
     private static int manhattan(BlockPos a, BlockPos b) {
         return Math.abs(a.getX() - b.getX()) + Math.abs(a.getY() - b.getY()) + Math.abs(a.getZ() - b.getZ());
+    }
+
+    /** 从眼睛到目标打一条线，报出挡路的方块，让模型知道该挖什么、往哪绕。 */
+    private String blockHint(BlockPos goal) {
+        ServerLevel level = bot.level();
+        Vec3 eye = bot.getEyePosition();
+        Vec3 delta = Vec3.atCenterOf(goal).subtract(eye);
+        double length = delta.length();
+        if (length < 0.01) {
+            return "附近地形";
+        }
+        Vec3 unit = delta.scale(1.0 / length);
+        Set<String> hits = new LinkedHashSet<>();
+        BlockPos last = null;
+        for (double walked = 0.5; walked <= length && hits.size() < 3; walked += 0.5) {
+            BlockPos pos = BlockPos.containing(eye.add(unit.scale(walked)));
+            if (pos.equals(last)) {
+                continue;
+            }
+            last = pos;
+            BlockState state = level.getBlockState(pos);
+            if (state.getCollisionShape(level, pos).isEmpty()) {
+                continue;
+            }
+            hits.add(BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString().replace("minecraft:", "")
+                    + "@(" + pos.getX() + "," + pos.getY() + "," + pos.getZ() + ")");
+        }
+        return hits.isEmpty() ? "地形/水/悬崖" : String.join("、", hits);
     }
 
     private record Neighbor(BlockPos pos, double cost) {
@@ -652,6 +872,8 @@ public final class BotController {
             }
             path = found;
             pathIndex = 0;
+            lastNodeIndex = -1;
+            stuckTicks = 0;
             moveTicks = 0;
             moveBroadcast = 0;
             moveGoal = stand;
@@ -1247,6 +1469,10 @@ public final class BotController {
             }
             StringBuilder item = new StringBuilder(shortType(entity.getType()))
                     .append(fmt(Math.sqrt(entity.distanceToSqr(bot)))).append("格");
+            if (entity instanceof ServerPlayer player) {
+                item.append("@(").append(player.getBlockX()).append(",").append(player.getBlockY())
+                        .append(",").append(player.getBlockZ()).append(") 血 ").append(fmt(player.getHealth()));
+            }
             if (entity instanceof Mob mob && mob.getTarget() == bot) {
                 item.append("·正打你");
             }
@@ -1349,17 +1575,27 @@ public final class BotController {
             sb.append("，正在吃东西");
         }
         List<String> nearby = new ArrayList<>();
-        for (net.minecraft.server.level.ServerPlayer player : server.getPlayerList().getPlayers()) {
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             if (player == bot) {
                 continue;
             }
-            double distance = Math.sqrt(player.distanceToSqr(bot));
-            if (distance <= 48) {
-                nearby.add(player.getName().getString() + "(" + fmt(distance) + "格)");
+            String name = player.getName().getString();
+            String pos = " @ (" + player.getBlockX() + ", " + player.getBlockY() + ", " + player.getBlockZ() + ")";
+            if (player.level() != bot.level()) {
+                nearby.add(name + " 在 " + player.level().dimension().identifier().getPath() + pos + "，跟你不在同一个维度");
+                continue;
             }
+            double distance = Math.sqrt(player.distanceToSqr(bot));
+            nearby.add(name + "(" + fmt(distance) + "格)" + pos + "，生命 "
+                    + fmt(player.getHealth()) + "/" + fmt(player.getMaxHealth()));
         }
-        sb.append("，附近玩家：").append(nearby.isEmpty() ? "无" : String.join("、", nearby));
+        sb.append("，附近玩家：").append(nearby.isEmpty() ? "无" : String.join("；", nearby));
         sb.append("\n").append(nearbySummary());
+        String damage = damageReport();
+        if (!damage.isEmpty()) {
+            sb.append("\n").append(damage);
+        }
+        sb.append(recentAlerts());
         return sb.toString();
     }
 
@@ -1406,6 +1642,7 @@ public final class BotController {
         ServerLevel level = bot.level();
         BlockPos center = bot.blockPosition();
         Map<String, Integer> counts = new HashMap<>();
+        List<BlockPos> interactables = new ArrayList<>();
         for (int dx = -r; dx <= r; dx++) {
             for (int dy = -r; dy <= r; dy++) {
                 for (int dz = -r; dz <= r; dz++) {
@@ -1419,6 +1656,9 @@ public final class BotController {
                         continue;
                     }
                     counts.merge(id, 1, Integer::sum);
+                    if (isInteractive(id)) {
+                        interactables.add(pos.immutable());
+                    }
                 }
             }
         }
@@ -1428,7 +1668,7 @@ public final class BotController {
         List<Map.Entry<String, Integer>> entries = new ArrayList<>(counts.entrySet());
         entries.sort((a, b) -> Integer.compare(b.getValue(), a.getValue()));
         StringBuilder sb = new StringBuilder();
-        sb.append("半径 ").append(r).append(" 内：");
+        sb.append("半径 ").append(r).append(" 内（统计包含墙后和地下，不代表看得见）：");
         int limit = Math.min(20, entries.size());
         for (int i = 0; i < limit; i++) {
             if (i > 0) sb.append("，");
@@ -1438,7 +1678,43 @@ public final class BotController {
         if (entries.size() > limit) {
             sb.append("，……还有 ").append(entries.size() - limit).append(" 种");
         }
+        appendInteractables(sb, interactables, center);
         return sb.toString();
+    }
+
+    /** 容器/工作台单独列出来，并且只有真的看得见才算「附近有」。 */
+    private void appendInteractables(StringBuilder sb, List<BlockPos> blocks, BlockPos center) {
+        if (blocks.isEmpty()) {
+            return;
+        }
+        blocks.sort(Comparator.comparingDouble(pos -> pos.distSqr(center)));
+        ServerLevel level = bot.level();
+        Vec3 eye = bot.getEyePosition();
+        List<String> visible = new ArrayList<>();
+        int hidden = 0;
+        for (BlockPos pos : blocks) {
+            if (!hasLineOfSight(eye, pos)) {
+                hidden++;
+                continue;
+            }
+            if (visible.size() < 5) {
+                visible.add(BuiltInRegistries.BLOCK.getKey(level.getBlockState(pos).getBlock()).toString()
+                        .replace("minecraft:", "")
+                        + "@(" + pos.getX() + "," + pos.getY() + "," + pos.getZ() + ")，距 "
+                        + fmt(Math.sqrt(pos.distSqr(center))) + " 格");
+            }
+        }
+        if (!visible.isEmpty()) {
+            sb.append("\n能看见的容器/工作台：").append(String.join("；", visible));
+        }
+        if (hidden > 0) {
+            sb.append("\n还有 ").append(hidden)
+                    .append(" 个容器/工作台被墙或地面挡着，看不见也用不上，别把它当成「附近有箱子」");
+        }
+    }
+
+    private static boolean isInteractive(String id) {
+        return INTERACTIVE_BLOCKS.contains(id) || id.endsWith("shulker_box");
     }
 
     public String findBlock(String block, int radius) {
@@ -1550,5 +1826,17 @@ public final class BotController {
     }
 
     private record DelayTask(int deadline, CompletableFuture<Void> future) {
+    }
+
+    /** 一条周围感知。consumed 表示已经单独叫醒过 AI 了。 */
+    private static final class Alert {
+        final String text;
+        final int tick;
+        boolean consumed;
+
+        Alert(String text, int tick) {
+            this.text = text;
+            this.tick = tick;
+        }
     }
 }

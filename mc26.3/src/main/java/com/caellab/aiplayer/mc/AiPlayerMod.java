@@ -23,6 +23,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.Vec3;
 
@@ -42,6 +43,7 @@ public final class AiPlayerMod implements ModInitializer {
     public static BridgeServer BRIDGE;
 
     private static long nextAutonomyTick;
+    private static long nextPerceptionTick;
     private static long idleUntilTick;
     private static int deadTicks;
 
@@ -85,6 +87,7 @@ public final class AiPlayerMod implements ModInitializer {
             syncBotName();
             tickAutonomy(server);
             tickChat(server);
+            tickPerception(server);
         });
 
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
@@ -142,7 +145,59 @@ public final class AiPlayerMod implements ModInitializer {
         } else if (AiConfig.get().autonomy) {
             sb.append("\n状态：自主行动中");
         }
+        AiAgent agent = AGENT;
+        if (agent != null) {
+            String task = agent.taskLine();
+            if (!task.isEmpty()) {
+                sb.append("\n").append(task);
+            }
+        }
         return sb.toString();
+    }
+
+    /** 假玩家掉血时由实体回调：记伤害来源，顺便准备叫醒 AI 让它反应。 */
+    public static void onBotDamaged(DamageSource source, float amount, float healthAfter) {
+        BotController controller = CONTROLLER;
+        if (controller != null) {
+            controller.recordDamage(source, amount, healthAfter);
+        }
+    }
+
+    /** 有怪靠近 / 玩家挨打或走远 / 刚被打：空闲时主动交给 AI，不用玩家自己报坐标。 */
+    private static void tickPerception(MinecraftServer server) {
+        AiConfig config = AiConfig.get();
+        BotController controller = CONTROLLER;
+        AiAgent agent = AGENT;
+        if (controller == null || agent == null || BOT == null || BOT.isDeadOrDying() || BOT.isRemoved()) {
+            return;
+        }
+        if (!config.perception || agent.isBusy()) {
+            return;
+        }
+        long now = server.getTickCount();
+        if (now < nextPerceptionTick) {
+            return;
+        }
+        List<String> pending = controller.pendingAlerts();
+        if (pending.isEmpty()) {
+            return;
+        }
+        if (isResting()) {
+            // 休眠期间只有挨打才叫醒，别的感知攒着
+            boolean hurt = pending.stream().anyMatch(line -> line.startsWith("你刚被"));
+            if (!hurt) {
+                return;
+            }
+            wake();
+        }
+        controller.markAlertsConsumed();
+        nextPerceptionTick = now + 60;
+        StringBuilder text = new StringBuilder("（周围感知，不是玩家在跟你说话）\n");
+        for (String line : pending) {
+            text.append("- ").append(line).append('\n');
+        }
+        text.append("该跑就跑、该打就打，不用回答；想提醒玩家再用 send_chat。");
+        agent.alert(text.toString(), 6);
     }
 
     /** 让 AI 自己休息一段时间，期间不做自主行动。 */
@@ -181,7 +236,7 @@ public final class AiPlayerMod implements ModInitializer {
         if (!config.autonomy || agent == null || BOT == null || BOT.isDeadOrDying() || BOT.isRemoved()) {
             return;
         }
-        if (isResting() || config.effectiveApiKey().isEmpty() || agent.isBusy()) {
+        if (isResting() || config.effectiveApiKey().isEmpty() || agent.isBusy() || agent.hasTask()) {
             return;
         }
         long now = server.getTickCount();
@@ -190,10 +245,11 @@ public final class AiPlayerMod implements ModInitializer {
         }
         nextAutonomyTick = now + 20L * Math.max(5, config.autonomyIntervalSeconds);
         agent.askAutonomy("（自主行动）现在没有玩家指令。先看状态和周围环境，挑一个具体、能在几分钟内完成的小目标"
-                + "（例如砍几个木头、走到附近一个地方、找一种方块），然后连续调用工具直到完成。"
+                + "（例如砍几个木头、走到附近一个地方、找一种方块）。"
+                + "定下来先用 set_task 记下目标，然后连续调用工具直到完成，做完用 finish_task 收尾。"
                 + "不要反复查看同一个状态，不要只转头看；一步做完就立刻做下一步。"
                 + "需要等方块或怪物变化时才用 wait，不要用 wait 拖时间。"
-                + "不要破坏玩家建筑，不要攻击玩家；完成后用一句话说结果，想休息就调用 idle。", 8);
+                + "不要破坏玩家建筑，不要攻击玩家；没事可做时不用硬找事。", 8);
     }
 
     /** 玩家聊天先攒 2 秒，连着发多条也一起看；由 AI 自己决定回不回、回几条。 */
@@ -418,6 +474,8 @@ public final class AiPlayerMod implements ModInitializer {
         }
         sb.append("，图片输入：").append(config.vision ? "开" : "关")
                 .append("，思考：").append(config.thinking).append("（").append(config.reasoningEffort).append("）");
+        sb.append("\n感知：").append(config.perception ? "开（怪靠近、玩家挨打/走动会主动告诉 AI）" : "关")
+                .append("，任务续跑：").append(config.taskLoop ? "开（没做完自动接着做）" : "关");
         sb.append("\n提示词：").append(config.systemPrompt == null || config.systemPrompt.isBlank()
                 ? "内置默认" : "自定义（" + config.systemPrompt.length() + " 字）");
         if (isResting()) {

@@ -137,6 +137,29 @@ public final class AiPlayerCommand {
                                     say(context.getSource(), "自主行动已关闭");
                                     return 1;
                                 })))
+                        .then(Commands.literal("perception")
+                                .requires(AiPlayerCommand::canUse)
+                                .executes(context -> {
+                                    AiConfig config = AiConfig.get();
+                                    say(context.getSource(), "周围感知：" + (config.perception ? "开" : "关")
+                                            + "（怪靠近、玩家挨打/走动时主动告诉 AI）；任务续跑："
+                                            + (config.taskLoop ? "开" : "关") + "。用 /aiplayer perception on|off 切换");
+                                    return 1;
+                                })
+                                .then(Commands.literal("on").executes(context -> {
+                                    AiConfig config = AiConfig.get();
+                                    config.perception = true;
+                                    config.save();
+                                    say(context.getSource(), "周围感知已开启");
+                                    return 1;
+                                }))
+                                .then(Commands.literal("off").executes(context -> {
+                                    AiConfig config = AiConfig.get();
+                                    config.perception = false;
+                                    config.save();
+                                    say(context.getSource(), "周围感知已关闭（怪靠近、玩家挨打不再主动汇报）");
+                                    return 1;
+                                })))
                         .then(Commands.literal("invulnerable")
                                 .requires(AiPlayerCommand::canUse)
                                 .executes(context -> {
@@ -336,6 +359,7 @@ public final class AiPlayerCommand {
         say(source, "status — 查看模型、Bot、外部通道状态");
         say(source, "autonomy on|off — 自主行动开关");
         say(source, "invulnerable on|off — 无敌开关，改完立即生效（被打死会 5 秒后重生成）");
+        say(source, "perception on|off — 周围感知：怪靠近、玩家挨打/走远时主动告诉 AI");
         say(source, "thinking [auto|on|off] — 思考模式；auto 只在第一轮规划时思考，off 最快，on 最稳");
         say(source, "provider [id] — 列出/切换供应商预设（DeepSeek、OpenAI、Anthropic、Gemini、Kimi、GLM、千问、xAI、Mistral、Groq、硅基流动、OpenRouter）");
         say(source, "model [id] — 列出当前供应商的预设模型，或直接换模型");

@@ -1,5 +1,6 @@
 package com.caellab.aiplayer.mc.bot;
 
+import com.caellab.aiplayer.mc.AiPlayerMod;
 import com.mojang.authlib.GameProfile;
 import net.minecraft.core.UUIDUtil;
 import net.minecraft.network.protocol.PacketFlow;
@@ -10,6 +11,7 @@ import net.minecraft.server.level.ClientInformation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.CommonListenerCookie;
+import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Relative;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.level.GameType;
@@ -44,6 +46,17 @@ public final class AiPlayerEntity extends ServerPlayer {
         server.getPlayerList().broadcastAll(new ClientboundRotateHeadPacket(bot, (byte) (bot.getYHeadRot() * 256f / 360f)));
         server.getPlayerList().broadcastAll(ClientboundEntityPositionSyncPacket.of(bot));
         return bot;
+    }
+
+    @Override
+    public boolean hurtServer(ServerLevel level, DamageSource source, float damage) {
+        float before = this.getHealth();
+        boolean result = super.hurtServer(level, source, damage);
+        float after = this.getHealth();
+        if (after < before && this == AiPlayerMod.BOT) {
+            AiPlayerMod.onBotDamaged(source, before - after, after);
+        }
+        return result;
     }
 
     @Override
