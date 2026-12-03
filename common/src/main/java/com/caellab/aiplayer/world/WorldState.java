@@ -42,7 +42,8 @@ public final class WorldState {
     public BotSnapshot bot;
     public long savedAt;
 
-    private Path file;
+    /** 文件路径不进 JSON。 */
+    private transient Path file;
 
     public WorldState() {
     }
@@ -89,8 +90,8 @@ public final class WorldState {
             } catch (IOException atomicFailed) {
                 Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
             }
-        } catch (IOException ignored) {
-            // 只读存档之类的情况不该拖垮游戏
+        } catch (IOException | RuntimeException ignored) {
+            // 只读存档、序列化失败之类的情况不该拖垮游戏
         }
     }
 
