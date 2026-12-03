@@ -9,6 +9,12 @@ base {
     archivesName = project.archives_base_name
 }
 
+loom {
+    mixin {
+        defaultRefmapName = "aiplayer.refmap.json"
+    }
+}
+
 repositories {
     mavenCentral()
 }

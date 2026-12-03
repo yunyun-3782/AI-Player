@@ -75,6 +75,9 @@ public final class AiAgent {
     /** 当前长期目标。玩家给的任务、模型自己 set_task 的目标都记在这，没做完就自动接着做。 */
     private volatile String task;
     private volatile long taskSince;
+    /** 任务实际运行了多久（只累计正常服务器 tick 的间隔，暂停和长卡顿不算）。 */
+    private volatile long taskActiveMillis;
+    private volatile long lastTickMillis;
     private volatile int taskContinues;
     /** 有旧对话被归档进 journal，下一轮提醒模型整理进长期记忆。 */
     private volatile boolean pendingMemoryDigest;
@@ -156,6 +159,8 @@ public final class AiAgent {
         }
         task = text;
         taskSince = System.currentTimeMillis();
+        taskActiveMillis = 0;
+        lastTickMillis = taskSince;
         taskContinues = 0;
         Timeline.get().record("task", "新任务：" + text);
     }
@@ -164,6 +169,7 @@ public final class AiAgent {
     public synchronized String finishTask(String result) {
         String goal = task;
         task = null;
+        taskActiveMillis = 0;
         taskContinues = 0;
         if (goal == null) {
             return "当前没有挂着的任务";
@@ -192,12 +198,36 @@ public final class AiAgent {
 
     /** 从存档恢复任务，不算新任务、也不重置进度。 */
     public synchronized void restoreTask(String goal, long since) {
+        restoreTask(goal, since, 0L);
+    }
+
+    public synchronized void restoreTask(String goal, long since, long activeMillis) {
         if (goal == null || goal.isBlank()) {
             return;
         }
         task = goal.trim();
         taskSince = since > 0 ? since : System.currentTimeMillis();
+        taskActiveMillis = Math.max(0L, activeMillis);
+        lastTickMillis = System.currentTimeMillis();
         taskContinues = 0;
+    }
+
+    /** 每个服务器 tick 调一次；暂停/卡顿造成的大间隔不计入任务运行时间。 */
+    public void onGameTick() {
+        long now = System.currentTimeMillis();
+        synchronized (this) {
+            if (task != null && lastTickMillis > 0) {
+                long gap = now - lastTickMillis;
+                if (gap > 0 && gap <= 250) {
+                    taskActiveMillis += gap;
+                }
+            }
+            lastTickMillis = now;
+        }
+    }
+
+    public synchronized long taskActiveMillis() {
+        return taskActiveMillis;
     }
 
     /** 从存档恢复任务后，进世界先给模型一个开头，别干等着玩家催。 */
@@ -740,9 +770,10 @@ public final class AiAgent {
                     return;
                 }
             }
-            if (taskContinues >= MAX_TASK_CONTINUES || System.currentTimeMillis() - taskSince > maxMillis) {
+            if (taskContinues >= MAX_TASK_CONTINUES || taskActiveMillis > maxMillis) {
                 synchronized (this) {
                     task = null;
+                    taskActiveMillis = 0;
                     taskContinues = 0;
                 }
                 String note = "任务「" + shortGoal(goal) + "」做到时间上限，进度已经写进 journal，先歇下来等玩家。";
@@ -869,6 +900,7 @@ public final class AiAgent {
                    要单独看装备用 get_equipment。丢了东西、死了、换了装备之后先看一眼背包再说话。
                 21. 记忆：重要的事（死亡、重生、承诺、地点、任务进展、玩家喜好、有效的办法）用 memory_write 分主题写成小文件；
                    动手前或卡住时先 memory_list + memory_read 翻翻以前记过什么，别重复踩坑。
+                   系统每轮只自动带 profile.md 和记忆索引，正文不会自动灌进来；要用某个记忆时先 memory_read 读全文。
                    记忆分两级：默认写「本世界」（这个存档的地点、玩家、经历），只在这个存档里成立的事别写全局；
                    性格、通用经验、跨存档的约定用 scope=global。
                    同样的多步任务做成 run_plan 脚本后可以用 skill_save 存成技能，下次 skill_run 直接复用。

@@ -702,17 +702,17 @@ public final class MemoryStore {
         StringBuilder sb = new StringBuilder("\n【长期记忆·全局】\n");
         String profile = readProfile();
         if (!profile.isBlank()) {
-            sb.append("我的档案（profile.md）：\n").append(clip(profile, 1000)).append("\n\n");
+            sb.append("我的档案（profile.md）：\n").append(profile.trim()).append("\n\n");
         }
         appendIndex(sb, global);
         if (world != null) {
             sb.append("\n【长期记忆·本世界】\n");
             appendIndex(sb, world);
             if (Files.isRegularFile(world.handover)) {
-                sb.append("\n上次交接（handover.md 摘要）：\n")
-                        .append(clip(readHandover(), 1200)).append("\n");
+                sb.append("交接文档 handover.md 有内容，需要时用 handover_read 读全文。\n");
             }
         }
+        sb.append("\n记忆正文不会自动加载，用 memory_read / memory_search / handover_read / journal_read 自己读。\n");
         briefingCache = sb.toString();
         briefingDirty = false;
         return briefingCache;
@@ -725,14 +725,9 @@ public final class MemoryStore {
             return;
         }
         sb.append(bank.label).append("记忆索引：\n");
-        int shown = 0;
         for (MemoryFile file : files) {
             sb.append("- ").append(file.name).append(" — ").append(file.description)
                     .append("（").append(file.type).append("）\n");
-            if (++shown >= 20) {
-                sb.append("……还有 ").append(files.size() - shown).append(" 个，memory_list 看全部\n");
-                break;
-            }
         }
     }
 
@@ -858,13 +853,6 @@ public final class MemoryStore {
             }
         }
         return "（无描述）";
-    }
-
-    private static String clip(String text, int max) {
-        if (text == null) {
-            return "";
-        }
-        return text.length() <= max ? text : text.substring(0, max) + "\n…（已截断）";
     }
 
     private static boolean memoryEnabled() {

@@ -8,6 +8,9 @@
     "CaelLab"
   ],
   "environment": "*",
+  "mixins": [
+    "aiplayer.mixins.json"
+  ],
   "entrypoints": {
     "main": [
       "com.caellab.aiplayer.mc.AiPlayerMod"

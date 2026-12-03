@@ -64,7 +64,7 @@ public final class AiPlayerMod implements ModInitializer {
     public static final String MOD_ID = "aiplayer";
 
     public static MinecraftServer SERVER;
-    public static AiPlayerEntity BOT;
+    public static volatile AiPlayerEntity BOT;
     public static BotController CONTROLLER;
     public static ToolRegistry TOOLS;
     public static AiAgent AGENT;
@@ -135,7 +135,7 @@ public final class AiPlayerMod implements ModInitializer {
             BRIDGE.start();
             WorldState state = WorldState.get();
             if (state.task != null && !state.task.isBlank()) {
-                AGENT.restoreTask(state.task, state.taskSince);
+                AGENT.restoreTask(state.task, state.taskSince, state.taskActiveMillis);
             }
             nextAutonomyTick = server.getTickCount()
                     + 20L * Math.max(5, AiConfig.get().autonomyIntervalSeconds);
@@ -168,6 +168,9 @@ public final class AiPlayerMod implements ModInitializer {
         ServerTickEvents.END_SERVER_TICK.register(server -> {
             if (CONTROLLER != null) {
                 CONTROLLER.tick();
+            }
+            if (AGENT != null) {
+                AGENT.onGameTick();
             }
             tickDeadBot(server);
             syncBotName();
@@ -362,6 +365,7 @@ public final class AiPlayerMod implements ModInitializer {
         AiAgent agent = AGENT;
         state.task = agent == null ? null : agent.taskText();
         state.taskSince = agent == null ? 0L : agent.taskSince();
+        state.taskActiveMillis = agent == null ? 0L : agent.taskActiveMillis();
         state.restUntil = isResting() ? System.currentTimeMillis() + restRemainingSeconds() * 1000L : 0L;
         state.setTimeline(Timeline.get().snapshot(160));
         AiPlayerEntity bot = BOT;
@@ -534,7 +538,7 @@ public final class AiPlayerMod implements ModInitializer {
                 agent.interruptForChat();
                 BotController controller = CONTROLLER;
                 if (controller != null) {
-                    controller.stop();
+                    controller.yieldForChat();
                 }
             }
             return;

@@ -80,6 +80,8 @@ public final class BotController {
     private static final double REACH_SQR = 4.5 * 4.5;
     /** 挖之前允许自动走过去的距离上限。 */
     private static final double MINE_APPROACH_SQR = 8.0 * 8.0;
+    /** 优先站到这么近再挖，掉落物才进得了背包。 */
+    private static final double PICKUP_REACH_SQR = 1.8 * 1.8;
     private static final int EAT_TICKS = 32;
     /** 一个计划最多多少步，防止模型写一屏把机器人锁死一整天。 */
     private static final int MAX_PLAN_STEPS = 32;
@@ -115,15 +117,20 @@ public final class BotController {
     /** 卡住检测：路点序号长时间不变就重算路径。 */
     private int lastNodeIndex = -1;
     private int stuckTicks;
+    /** 连续重算路径的次数；一直没进展就别硬走。 */
+    private int replanAttempts;
 
     private BlockPos minePos;
     private int mineTicks;
     private int mineNeeded;
-    private boolean mineDrops;
+    /** 主手工具不对、挖了也不掉东西（只影响提示，不再压掉掉落判定）。 */
+    private boolean mineWarnNoDrops;
     private int mineBreakStage = -1;
     private CompletableFuture<String> mineFuture;
     /** 先走过去再挖的目标。 */
     private BlockPos pendingMinePos;
+    /** 玩家说话时置位：挖完当前这一格就收手，不在最后一步硬掐。 */
+    private boolean yieldAfterStep;
 
     private ItemStack eatStack = ItemStack.EMPTY;
     private int eatTicks;
@@ -528,6 +535,7 @@ public final class BotController {
         if (closed) {
             return failed("AI 玩家已移除");
         }
+        yieldAfterStep = false;
         cancelMove("被新的移动指令打断");
         BlockPos goal = new BlockPos(x, y, z);
         if (!isWalkable(goal)) {
@@ -578,9 +586,15 @@ public final class BotController {
         } else {
             lastNodeIndex = pathIndex;
             stuckTicks = 0;
+            replanAttempts = 0;
         }
         if (stuckTicks > 80) {
             stuckTicks = 0;
+            if (++replanAttempts > 3) {
+                failMove("在原地卡住好几次了：" + blockHint(moveGoal)
+                        + " 挡着，头顶或者脚边过不去；可以先把挡路的方块挖开再走，或者换个目标");
+                return;
+            }
             List<BlockPos> again = findPath(bot.blockPosition(), moveGoal);
             if (again == null) {
                 failMove("走不过去：" + blockHint(moveGoal) + " 挡住，绕不开");
@@ -615,9 +629,15 @@ public final class BotController {
             // 离得远就全速，快到了就收着点，免得冲过路点
             bot.zza = distance > 1.2 ? 1f : (float) Math.max(0.3, distance);
             bot.setSprinting(distance > 2.5);
-            // 上一格台阶，或者前面被挡住，就跳一下
-            if (bot.onGround() && (ty - bot.getY() > 0.55 || (bot.horizontalCollision && distance > 0.8))) {
-                bot.jumpFromGround();
+            // 上一格台阶，或者前面被挡住，就跳一下；头顶压着树叶/方块时跳也白跳，
+            // 只会原地一蹦一蹦，攒卡住计数让它重算路线
+            boolean needJump = ty - bot.getY() > 0.55 || (bot.horizontalCollision && distance > 0.8);
+            if (needJump && bot.onGround()) {
+                if (hasJumpRoom(bot.blockPosition())) {
+                    bot.jumpFromGround();
+                } else {
+                    stuckTicks += 5;
+                }
             }
         } else {
             bot.setSprinting(false);
@@ -649,6 +669,7 @@ public final class BotController {
         pathIndex = 0;
         lastNodeIndex = -1;
         stuckTicks = 0;
+        replanAttempts = 0;
     }
 
     private void completeMove(String message) {
@@ -781,6 +802,13 @@ public final class BotController {
         return !belowState.getCollisionShape(level, below).isEmpty() || !belowState.getFluidState().isEmpty();
     }
 
+    /** 能不能跳：跳跃会把人头顶抬到脚上方第三格，那格有树叶/方块就跳不起来。 */
+    private boolean hasJumpRoom(BlockPos pos) {
+        ServerLevel level = bot.serverLevel();
+        BlockPos head = pos.above(2);
+        return level.getBlockState(head).getCollisionShape(level, head).isEmpty();
+    }
+
     private static List<BlockPos> buildPath(PathNode node) {
         List<BlockPos> result = new ArrayList<>();
         PathNode current = node;
@@ -841,6 +869,7 @@ public final class BotController {
         if (closed) {
             return failed("AI 玩家已移除");
         }
+        yieldAfterStep = false;
         if (script == null || script.isBlank()) {
             return failed("计划是空的");
         }
@@ -870,6 +899,11 @@ public final class BotController {
 
     private void planStep(CompletableFuture<String> future, List<String> steps, int index, StringBuilder log) {
         if (planFuture != future) {
+            return;
+        }
+        if (yieldAfterStep) {
+            yieldAfterStep = false;
+            finishPlan(future, log, "先回应玩家");
             return;
         }
         if (closed) {
@@ -992,6 +1026,7 @@ public final class BotController {
         if (closed) {
             return failed("AI 玩家已移除");
         }
+        yieldAfterStep = false;
         ServerLevel level = bot.serverLevel();
         BlockPos pos = target.immutable();
         BlockState state = level.getBlockState(pos);
@@ -1007,12 +1042,20 @@ public final class BotController {
         cancelMining("被新的挖掘任务打断");
 
         mineFuture = new CompletableFuture<>();
+        // 先试着站到方块旁边：挖完掉落物就在脚边，原版拾取能直接收进背包
+        if (canMine(pos) && bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(pos)) <= PICKUP_REACH_SQR) {
+            beginMine(pos);
+            return mineFuture;
+        }
+        if (approach(pos, PICKUP_REACH_SQR)) {
+            return mineFuture;
+        }
+        // 够不着或被墙挡住：退回普通的伸手距离
         if (canMine(pos)) {
             beginMine(pos);
             return mineFuture;
         }
-        // 够不着或被墙挡住：先走到一个够得着又能看见的位置
-        if (!approach(pos)) {
+        if (!approach(pos, REACH_SQR)) {
             mineFuture = null;
             return failed("挖不到：4.5 格内没有能站又能看见它的位置，先 move_to 换个地方");
         }
@@ -1025,11 +1068,13 @@ public final class BotController {
         float hardness = state.getDestroySpeed(level, pos);
         ItemStack tool = bot.getMainHandItem();
         float speed = Math.max(0.1f, tool.getDestroySpeed(state));
+        boolean canHarvest = !state.requiresCorrectToolForDrops() || tool.isCorrectToolForDrops(state);
         minePos = pos;
         mineTicks = 0;
         mineBreakStage = -1;
-        mineNeeded = (int) Math.max(3, Math.min(600, hardness * 30 / speed));
-        mineDrops = tool.isCorrectToolForDrops(state);
+        // 有正确工具按 1.5 倍硬度算，没有按 5 倍（和原版徒手/错工具一致）
+        mineNeeded = (int) Math.max(3, Math.min(600, hardness * (canHarvest ? 30 : 100) / speed));
+        mineWarnNoDrops = !canHarvest;
         face(Vec3.atCenterOf(pos).x, Vec3.atCenterOf(pos).y, Vec3.atCenterOf(pos).z);
         broadcastPosition();
     }
@@ -1044,8 +1089,8 @@ public final class BotController {
             completeMine("方块已经不在了");
             return;
         }
-        if (!canMine(minePos)) {
-            failMine("视线被挡住了，挖掘取消");
+        if (bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(minePos)) > REACH_SQR) {
+            failMine("离目标超过 4.5 格，挖掘取消");
             return;
         }
         mineTicks++;
@@ -1061,24 +1106,32 @@ public final class BotController {
             return;
         }
         String id = BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString();
-        boolean drops = mineDrops;
-        level.destroyBlock(minePos, drops, bot);
-        completeMine("已挖掉 " + id + (drops ? "" : "（主手工具不对，没掉东西）"));
+        boolean noDrops = mineWarnNoDrops;
+        // 掉不掉由原版战利品表决定：不要求正确工具的方块，空手也该掉
+        level.destroyBlock(minePos, true, bot);
+        completeMine("已挖掉 " + id + (noDrops ? "（主手工具不对，这个方块不会掉东西）" : ""));
     }
 
     /** 挖矿前的自动靠近：找一个够得着又能看见目标的位置。 */
-    private boolean approach(BlockPos target) {
+    private boolean approach(BlockPos target, double maxSqr) {
         BlockPos origin = bot.blockPosition();
         List<BlockPos> candidates = new ArrayList<>();
+        double eyeHeight = bot.getEyeHeight();
+        Vec3 targetCenter = Vec3.atCenterOf(target);
         for (int dx = -3; dx <= 3; dx++) {
             for (int dy = -2; dy <= 2; dy++) {
                 for (int dz = -3; dz <= 3; dz++) {
                     BlockPos stand = target.offset(dx, dy, dz);
-                    if (stand.distSqr(target) > REACH_SQR) {
+                    if (stand.distSqr(target) > maxSqr) {
                         continue;
                     }
                     // 已经站在这里还是够不着/看不见，说明得换地方
                     if (stand.equals(origin) || !isWalkable(stand)) {
+                        continue;
+                    }
+                    // 站那儿得真看得见、够得着目标，不然走过去也白走
+                    Vec3 eye = new Vec3(stand.getX() + 0.5, stand.getY() + eyeHeight, stand.getZ() + 0.5);
+                    if (eye.distanceToSqr(targetCenter) > maxSqr || !hasLineOfSight(eye, target)) {
                         continue;
                     }
                     candidates.add(stand);
@@ -1086,7 +1139,7 @@ public final class BotController {
             }
         }
         candidates.sort(Comparator.comparingDouble(stand -> stand.distSqr(origin)));
-        for (int i = 0; i < Math.min(4, candidates.size()); i++) {
+        for (int i = 0; i < Math.min(8, candidates.size()); i++) {
             BlockPos stand = candidates.get(i);
             List<BlockPos> found = findPath(origin, stand);
             if (found == null) {
@@ -1193,6 +1246,7 @@ public final class BotController {
         if (closed) {
             return failed("AI 玩家已移除");
         }
+        yieldAfterStep = false;
         if (block == null || block.isBlank()) {
             return failed("要给一个方块 id");
         }
@@ -1210,7 +1264,17 @@ public final class BotController {
     }
 
     private void collectStep(CompletableFuture<String> future, String target, int want, int done, int radius) {
+        collectStep(future, target, want, done, radius, new HashSet<>(), 0);
+    }
+
+    private void collectStep(CompletableFuture<String> future, String target, int want, int done,
+                             int radius, Set<Long> skipped, int failures) {
         if (collectFuture != future) {
+            return;
+        }
+        if (yieldAfterStep) {
+            yieldAfterStep = false;
+            finishCollect(future, done, target, "先回应玩家");
             return;
         }
         if (closed) {
@@ -1221,7 +1285,7 @@ public final class BotController {
             finishCollect(future, done, target, null);
             return;
         }
-        BlockPos next = findVisibleBlock(target, radius);
+        BlockPos next = findVisibleBlock(target, radius, skipped);
         if (next == null) {
             finishCollect(future, done, target, done == 0 ? "附近没有能挖到的" : "附近没有了");
             return;
@@ -1229,25 +1293,40 @@ public final class BotController {
         if (bot.getEyePosition().distanceToSqr(Vec3.atCenterOf(next)) > MINE_APPROACH_SQR) {
             BlockPos hop = hopToward(next);
             if (hop == null) {
-                finishCollect(future, done, target, "走不过去");
+                retryCollect(future, target, want, done, radius, skipped, failures, next, "走不过去");
                 return;
             }
             moveTo(hop.getX(), hop.getY(), hop.getZ()).whenComplete((message, error) -> {
                 if (error != null) {
-                    finishCollect(future, done, target, "走不过去");
+                    retryCollect(future, target, want, done, radius, skipped, failures, next,
+                            "走不过去：" + rootMessage(error));
                 } else {
-                    collectStep(future, target, want, done, radius);
+                    collectStep(future, target, want, done, radius, skipped, failures);
                 }
             });
             return;
         }
         mine(next).whenComplete((message, error) -> {
             if (error != null) {
-                finishCollect(future, done, target, "挖不动了：" + rootMessage(error));
+                retryCollect(future, target, want, done, radius, skipped, failures, next,
+                        "挖不动了：" + rootMessage(error));
             } else {
-                collectStep(future, target, want, done + 1, radius);
+                // 站得近的时候等半秒，让掉落物先被捡进背包再走
+                delay(12).whenComplete((ignored, delayError) ->
+                        collectStep(future, target, want, done + 1, radius, skipped, 0));
             }
         });
+    }
+
+    /** 这一个挖不了就跳过换下一个可见的，连续失败太多次才收工。 */
+    private void retryCollect(CompletableFuture<String> future, String target, int want, int done,
+                              int radius, Set<Long> skipped, int failures, BlockPos failed, String note) {
+        if (failures + 1 >= 6) {
+            finishCollect(future, done, target, note);
+            return;
+        }
+        skipped.add(failed.asLong());
+        collectStep(future, target, want, done, radius, skipped, failures + 1);
     }
 
     private void finishCollect(CompletableFuture<String> future, int done, String target, String note) {
@@ -1255,7 +1334,8 @@ public final class BotController {
             collectFuture = null;
         }
         String name = target.replace("minecraft:", "");
-        String text = done == 0 ? "一个 " + name + " 都没挖到" : "挖到 " + done + " 个 " + name;
+        String text = done == 0 ? "一个 " + name + " 都没挖到"
+                : "挖了 " + done + " 个 " + name + "（背包里现在 " + countInInventory(target) + " 个）";
         if (note != null) {
             text += "（" + note + "）";
         }
@@ -1272,6 +1352,10 @@ public final class BotController {
 
     /** 找最近的一个「看得见」的目标方块，看不见的不算，省得像在隔空挖。 */
     private BlockPos findVisibleBlock(String target, int radius) {
+        return findVisibleBlock(target, radius, Set.of());
+    }
+
+    private BlockPos findVisibleBlock(String target, int radius, Set<Long> skipped) {
         ServerLevel level = bot.serverLevel();
         BlockPos center = bot.blockPosition();
         Vec3 eye = bot.getEyePosition();
@@ -1282,6 +1366,9 @@ public final class BotController {
             for (int z = center.getZ() - radius; z <= center.getZ() + radius; z++) {
                 for (int y = minY; y <= maxY; y++) {
                     BlockPos pos = new BlockPos(x, y, z);
+                    if (skipped.contains(pos.asLong())) {
+                        continue;
+                    }
                     BlockState state = level.getBlockState(pos);
                     if (state.isAir()) {
                         continue;
@@ -1474,6 +1561,7 @@ public final class BotController {
 
     /** 取消当前移动和挖掘。 */
     public String stop() {
+        yieldAfterStep = false;
         boolean stopped = false;
         if (moving) {
             failMove("被 stop 取消");
@@ -1498,6 +1586,18 @@ public final class BotController {
             stopped = true;
         }
         return stopped ? "已停止当前动作" : "当前没有正在进行的动作";
+    }
+
+    /**
+     * 玩家说话时让路：正在挖的方块让它挖完再停，别在最后一 tick 把裂纹清掉；
+     * 其余动作（寻路、计划、吃东西）立即停下。
+     */
+    public String yieldForChat() {
+        if (mineFuture != null) {
+            yieldAfterStep = true;
+            return "挖完这一格就停下回应玩家";
+        }
+        return stop();
     }
 
     public String dropItem(String item, int count) {

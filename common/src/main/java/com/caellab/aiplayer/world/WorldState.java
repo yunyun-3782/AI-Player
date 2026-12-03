@@ -30,6 +30,8 @@ public final class WorldState {
     /** 当前任务（没完成的话，下次进世界接着做）。 */
     public String task;
     public long taskSince;
+    /** 任务实际运行时间（毫秒，不含游戏暂停）。旧存档没有这个字段，按 0 算。 */
+    public long taskActiveMillis;
     /** 休眠到什么时候（epoch 毫秒，0 表示没在休眠）。 */
     public long restUntil;
     /** AI 自己设的重生点。 */
@@ -107,6 +109,7 @@ public final class WorldState {
             hintShown = loaded.hintShown;
             task = loaded.task;
             taskSince = loaded.taskSince;
+            taskActiveMillis = loaded.taskActiveMillis;
             restUntil = loaded.restUntil;
             respawnDimension = loaded.respawnDimension == null ? "" : loaded.respawnDimension;
             respawnX = loaded.respawnX;

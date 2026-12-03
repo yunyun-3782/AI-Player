@@ -68,6 +68,8 @@ public final class AiConfig {
     public boolean invulnerable = false;
     /** 自主行动：没人说话时也自己看看世界、做点安全的小事。 */
     public boolean autonomy = true;
+    /** AI 在场时打开暂停菜单/切窗口也不暂停世界（类似开 LAN）；关掉就按原版暂停。 */
+    public boolean keepRunningWhenPaused = true;
     /** 反射层：被打了还手、血太少退开、苦力怕贴脸就跑、饿了吃东西，这些不问模型直接做。 */
     public boolean reflexes = true;
     public int autonomyIntervalSeconds = 20;
