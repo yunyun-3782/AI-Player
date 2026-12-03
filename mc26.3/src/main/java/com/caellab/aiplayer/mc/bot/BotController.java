@@ -42,6 +42,9 @@ import net.minecraft.world.item.crafting.CraftingRecipe;
 import net.minecraft.world.item.crafting.Ingredient;
 import net.minecraft.world.item.crafting.PlacementInfo;
 import net.minecraft.world.item.crafting.RecipeHolder;
+import net.minecraft.world.item.crafting.ShapedRecipe;
+import net.minecraft.world.item.crafting.display.RecipeDisplay;
+import net.minecraft.world.item.crafting.display.SlotDisplayContext;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
@@ -2492,12 +2495,13 @@ public final class BotController {
             return "没有这个物品：" + item;
         }
         boolean hasTable = findVisibleBlock("minecraft:crafting_table", 5) != null;
+        List<CraftingRecipe> recipes = recipesFor(target);
         int want = Math.max(1, Math.min(64, count));
         int made = 0;
         int rounds = 0;
         String failure = "";
         while (want > 0 && rounds++ < 64) {
-            CraftOutcome outcome = craftOnce(target, hasTable);
+            CraftOutcome outcome = craftOnce(target, hasTable, recipes);
             if (outcome == null || !outcome.ok) {
                 failure = outcome == null ? "" : outcome.message;
                 break;
@@ -2513,13 +2517,21 @@ public final class BotController {
         return "合成了 " + made + " 个 " + id + "（背包现在 " + countInInventory(id) + " 个）";
     }
 
-    private CraftOutcome craftOnce(Item target, boolean hasTable) {
+    /** 能产出目标物品的配方；一次合成里只筛一遍，别每一轮都扫全表。 */
+    private List<CraftingRecipe> recipesFor(Item target) {
+        List<CraftingRecipe> result = new ArrayList<>();
+        for (RecipeHolder<?> holder : server.getRecipeManager().getRecipes()) {
+            if (holder.value() instanceof CraftingRecipe recipe && !recipe.isSpecial() && produces(recipe, target)) {
+                result.add(recipe);
+            }
+        }
+        return result;
+    }
+
+    private CraftOutcome craftOnce(Item target, boolean hasTable, List<CraftingRecipe> recipes) {
         Inventory inventory = bot.getInventory();
         String fallback = "";
-        for (RecipeHolder<?> holder : server.getRecipeManager().getRecipes()) {
-            if (!(holder.value() instanceof CraftingRecipe recipe) || recipe.isSpecial()) {
-                continue;
-            }
+        for (CraftingRecipe recipe : recipes) {
             PlacementInfo placement = recipe.placementInfo();
             if (placement.isImpossibleToPlace()) {
                 continue;
@@ -2544,26 +2556,68 @@ public final class BotController {
                 }
                 continue;
             }
-            IntList slots = placement.slotsToIngredientIndex();
-            // 先按配方自己的槽位摆放；信息不完整时退回行优先
-            List<Integer> mapping = new ArrayList<>(9);
-            for (int i = 0; i < 9; i++) {
-                if (slots.size() == 9) {
-                    int index = slots.getInt(i);
-                    mapping.add(index >= 0 && index < ingredients.size() ? index : -1);
-                } else {
-                    mapping.add(i < ingredients.size() ? i : -1);
-                }
+            List<Integer> mapping = shapedMapping(recipe, placement);
+            if (mapping == null) {
+                continue;
             }
             CraftOutcome outcome = tryCraft(inventory, recipe, ingredients, mapping, target);
             if (outcome.ok) {
                 return outcome;
             }
-            if (slots.size() != 9 && !outcome.message.isBlank()) {
+            if (!outcome.message.isBlank()) {
                 fallback = outcome.message;
             }
         }
         return new CraftOutcome(false, ItemStack.EMPTY, fallback);
+    }
+
+    /** 只尝试真的能产出目标物品的配方，别把别的配方的缺料报错当成结果。 */
+    private boolean produces(CraftingRecipe recipe, Item target) {
+        var context = SlotDisplayContext.fromLevel(bot.level());
+        for (RecipeDisplay display : recipe.display()) {
+            if (display.result().resolveForFirstStack(context).getItem() == target) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 把配方的相对格位映射到 3x3。PlacementInfo 里的槽位按配方自身宽度排列，
+     * 直接塞进 3x3 会把竖着的木棍摆成横的。
+     */
+    private static List<Integer> shapedMapping(CraftingRecipe recipe, PlacementInfo placement) {
+        List<Integer> mapping = new ArrayList<>(9);
+        for (int i = 0; i < 9; i++) {
+            mapping.add(-1);
+        }
+        IntList slots = placement.slotsToIngredientIndex();
+        if (recipe instanceof ShapedRecipe shaped) {
+            int width = shaped.getWidth();
+            int height = shaped.getHeight();
+            if (width < 1 || height < 1 || width > 3 || height > 3) {
+                return null;
+            }
+            for (int i = 0; i < slots.size() && i < width * height; i++) {
+                int index = slots.getInt(i);
+                if (index < 0) {
+                    continue;
+                }
+                int x = i % width;
+                int y = i / width;
+                if (x < 3 && y < 3) {
+                    mapping.set(x + y * 3, index);
+                }
+            }
+            return mapping;
+        }
+        for (int i = 0; i < slots.size() && i < 9; i++) {
+            int index = slots.getInt(i);
+            if (index >= 0) {
+                mapping.set(i, index);
+            }
+        }
+        return mapping;
     }
 
     /** 2x2 手工合成：不知道配方形状就枚举材料在 4 格里的摆放，总能撞对。 */
@@ -2697,8 +2751,14 @@ public final class BotController {
     }
 
     private static String ingredientName(Ingredient ingredient) {
-        return ingredient.getSingleItem().map(holder -> BuiltInRegistries.ITEM.getKey(holder.value()).toString())
-                .orElse("某种材料");
+        var single = ingredient.getSingleItem();
+        if (single.isPresent()) {
+            return BuiltInRegistries.ITEM.getKey(single.get().value()).toString();
+        }
+        String names = ingredient.items().limit(3)
+                .map(holder -> BuiltInRegistries.ITEM.getKey(holder.value()).toString())
+                .collect(java.util.stream.Collectors.joining(" / "));
+        return names.isEmpty() ? "某种材料" : names;
     }
 
     private record CraftOutcome(boolean ok, ItemStack output, String message) {

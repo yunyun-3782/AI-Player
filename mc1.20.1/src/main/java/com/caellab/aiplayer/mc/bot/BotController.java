@@ -2490,12 +2490,13 @@ public final class BotController {
             return "没有这个物品：" + item;
         }
         boolean hasTable = findVisibleBlock("minecraft:crafting_table", 5) != null;
+        List<CraftingRecipe> recipes = recipesFor(target);
         int want = Math.max(1, Math.min(64, count));
         int made = 0;
         int rounds = 0;
         String failure = "";
         while (want > 0 && rounds++ < 64) {
-            CraftOutcome outcome = craftOnce(target, hasTable);
+            CraftOutcome outcome = craftOnce(target, hasTable, recipes);
             if (outcome == null || !outcome.ok) {
                 failure = outcome == null ? "" : outcome.message;
                 break;
@@ -2511,13 +2512,25 @@ public final class BotController {
         return "合成了 " + made + " 个 " + id + "（背包现在 " + countInInventory(id) + " 个）";
     }
 
-    private CraftOutcome craftOnce(Item target, boolean hasTable) {
-        Inventory inventory = bot.getInventory();
-        String fallback = "";
+    /** 能产出目标物品的配方；一次合成里只筛一遍，别每一轮都扫全表。 */
+    private List<CraftingRecipe> recipesFor(Item target) {
+        List<CraftingRecipe> result = new ArrayList<>();
         for (CraftingRecipe recipe : server.getRecipeManager().getAllRecipesFor(RecipeType.CRAFTING)) {
             if (recipe.isSpecial()) {
                 continue;
             }
+            ItemStack out = recipe.getResultItem(server.registryAccess());
+            if (!out.isEmpty() && out.getItem() == target) {
+                result.add(recipe);
+            }
+        }
+        return result;
+    }
+
+    private CraftOutcome craftOnce(Item target, boolean hasTable, List<CraftingRecipe> recipes) {
+        Inventory inventory = bot.getInventory();
+        String fallback = "";
+        for (CraftingRecipe recipe : recipes) {
             NonNullList<Ingredient> ingredients = recipe.getIngredients();
             List<Ingredient> list = new ArrayList<>(ingredients);
             if (!hasTable) {
@@ -2707,8 +2720,17 @@ public final class BotController {
 
     private static String ingredientName(Ingredient ingredient) {
         ItemStack[] items = ingredient.getItems();
-        return items.length == 0 ? "某种材料"
-                : BuiltInRegistries.ITEM.getKey(items[0].getItem()).toString();
+        if (items.length == 0) {
+            return "某种材料";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < Math.min(3, items.length); i++) {
+            if (i > 0) {
+                sb.append(" / ");
+            }
+            sb.append(BuiltInRegistries.ITEM.getKey(items[i].getItem()));
+        }
+        return sb.toString();
     }
 
     /** 1.20.1 的合成需要一个 CraftingContainer；这里做个只有 2x2 / 3x3 格子的轻量实现。 */
