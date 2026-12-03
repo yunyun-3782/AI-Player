@@ -67,6 +67,10 @@ public final class AiAgent {
     /** 有玩家消息在等：这期间别启动任务续跑，免得聊天又被顶到 16 轮之后。 */
     private volatile boolean playerWaiting;
     private boolean busy;
+    /** 正在飞的模型请求；玩家说话时直接掐掉，不用干等它想完或者超时。 */
+    private CompletableFuture<LlmResponse> activeRequest;
+    /** 每开始或中止一轮就加一，旧请求的回调看到对不上就直接丢掉。 */
+    private int turnSeq;
 
     /** 当前长期目标。玩家给的任务、模型自己 set_task 的目标都记在这，没做完就自动接着做。 */
     private volatile String task;
@@ -118,6 +122,29 @@ public final class AiAgent {
         yieldRequested = true;
     }
 
+    /**
+     * 玩家说话时叫停自主/任务/感知轮次：正在飞的模型请求直接取消，不等它想完。
+     * 正在跑工具的话只打个让位标记，由 runTools 在下一个工具前收尾。
+     */
+    public boolean interruptForChat() {
+        CompletableFuture<LlmResponse> request;
+        synchronized (this) {
+            if (!busy || (!turnYielding && !turnSilent)) {
+                return false;
+            }
+            turnSeq++;
+            request = activeRequest;
+            activeRequest = null;
+        }
+        if (request != null) {
+            request.cancel(true);
+            finish("", false);
+        } else {
+            yieldRequested = true;
+        }
+        return true;
+    }
+
     /** 记下一个长期目标，没完成就自动接着做。同一个目标重复记不会重置续跑预算。 */
     public synchronized void setTask(String goal) {
         if (goal == null || goal.isBlank()) {
@@ -152,6 +179,51 @@ public final class AiAgent {
 
     public synchronized String taskLine() {
         return task == null ? "" : "当前任务：" + task;
+    }
+
+    /** 存档用：当前任务的原文和开始时间。 */
+    public synchronized String taskText() {
+        return task;
+    }
+
+    public synchronized long taskSince() {
+        return taskSince;
+    }
+
+    /** 从存档恢复任务，不算新任务、也不重置进度。 */
+    public synchronized void restoreTask(String goal, long since) {
+        if (goal == null || goal.isBlank()) {
+            return;
+        }
+        task = goal.trim();
+        taskSince = since > 0 ? since : System.currentTimeMillis();
+        taskContinues = 0;
+    }
+
+    /** 从存档恢复任务后，进世界先给模型一个开头，别干等着玩家催。 */
+    public void resumeTask() {
+        String goal;
+        synchronized (this) {
+            goal = task;
+            if (goal == null || busy) {
+                return;
+            }
+        }
+        enqueue("（接着上次存档里的任务）目标：" + goal
+                + "\n先看当前状态、最近事件和时间线，判断上次做到哪一步，然后直接继续。"
+                + "别重新开始、别问玩家到哪了，也别只说「卡住了」；做不下去就 finish_task 说明原因。",
+                null, true, config.get().maxToolRounds, true, false);
+    }
+
+    /** 给外部 Agent 看的完整系统提示词（和内置模型用的是同一份）。 */
+    public String promptText() {
+        AiConfig cfg;
+        try {
+            cfg = config.get();
+        } catch (Throwable t) {
+            cfg = new AiConfig();
+        }
+        return systemPrompt(cfg);
     }
 
     /**
@@ -194,6 +266,7 @@ public final class AiAgent {
                 return;
             }
             busy = true;
+            turnSeq++;
             turnReply = reply;
             turnAutoReply = autoReply;
             turnSentChat = false;
@@ -211,6 +284,11 @@ public final class AiAgent {
         history.clear();
         queue.clear();
         turnRepeats.clear();
+        turnSeq++;
+        if (activeRequest != null) {
+            activeRequest.cancel(true);
+            activeRequest = null;
+        }
         synchronized (pendingEvents) {
             pendingEvents.clear();
         }
@@ -323,7 +401,32 @@ public final class AiAgent {
         }
 
         long startedAt = System.currentTimeMillis();
-        llm.chat(prompt, snapshot, tools, thinkingFor(round), tail).whenComplete((response, error) -> {
+        int seq;
+        synchronized (this) {
+            if (!busy) {
+                return;
+            }
+            seq = turnSeq;
+        }
+        CompletableFuture<LlmResponse> request =
+                llm.chat(prompt, snapshot, tools, thinkingFor(round), tail);
+        synchronized (this) {
+            if (seq != turnSeq) {
+                request.cancel(true);
+                return;
+            }
+            if (!request.isDone()) {
+                activeRequest = request;
+            }
+        }
+        request.whenComplete((response, error) -> {
+            synchronized (this) {
+                if (seq != turnSeq) {
+                    // 这一轮已经被玩家说话打断，迟到的结果直接丢掉
+                    return;
+                }
+                activeRequest = null;
+            }
             long elapsed = System.currentTimeMillis() - startedAt;
             if (elapsed > 8000) {
                 LOGGER.warn("模型响应慢：{} ms（第 {} 轮，{} 个工具，{} 字上下文）",
@@ -415,6 +518,17 @@ public final class AiAgent {
     }
 
     private void runTools(List<ToolCall> calls, int index, int round, List<String> images) {
+        if (yieldRequested && turnYielding) {
+            // 玩家在说话：这一批剩下的动作不做了，但每个 tool_call 都得补个结果，
+            // 不然历史里会留下没有结果的调用，下一轮请求直接报错。
+            for (int i = index; i < calls.size(); i++) {
+                ToolCall skipped = calls.get(i);
+                history.add(ChatMessage.tool(skipped.id(), skipped.name(), "玩家在说话，这一步没执行就停下了"));
+            }
+            yieldRequested = false;
+            finish("", false);
+            return;
+        }
         if (index >= calls.size()) {
             if (!images.isEmpty()) {
                 synchronized (pendingImages) {
@@ -543,6 +657,7 @@ public final class AiAgent {
             next = queue.poll();
             if (next != null) {
                 busy = true;
+                turnSeq++;
                 turnReply = next.reply;
                 turnAutoReply = next.autoReply;
                 turnSentChat = false;
@@ -754,13 +869,18 @@ public final class AiAgent {
                    要单独看装备用 get_equipment。丢了东西、死了、换了装备之后先看一眼背包再说话。
                 21. 记忆：重要的事（死亡、重生、承诺、地点、任务进展、玩家喜好、有效的办法）用 memory_write 分主题写成小文件；
                    动手前或卡住时先 memory_list + memory_read 翻翻以前记过什么，别重复踩坑。
+                   记忆分两级：默认写「本世界」（这个存档的地点、玩家、经历），只在这个存档里成立的事别写全局；
+                   性格、通用经验、跨存档的约定用 scope=global。
                    同样的多步任务做成 run_plan 脚本后可以用 skill_save 存成技能，下次 skill_run 直接复用。
                 22. 死亡是真的：死过就承认。死亡和重生会写进事件时间线和 journal；重生后先看时间、坐标、背包和死亡地点。
+                   想决定自己死在哪重生，就在安全的地方调 set_respawn（睡床会自动把重生点设在床边）；没设就回世界出生点。
                 23. 交接：上下文快满、任务告一段落、玩家让你休息/下线、或者你感觉「快忘了」的时候，
                    用 handover_write 写一份几百到几千字的交接文档（身份、经历、任务、玩家关系、地点、待办、教训）。
                    系统清空记忆前也会要求你先写；想回忆细节就用 handover_read 读全文，别只靠摘要猜。
                 24. 档案：profile.md 是你对自己的认识（性格、说话方式、喜欢/讨厌、和玩家的关系、长期目标）。
                    有真实变化再用 profile_write 更新，不要每次聊天都重写。
+                25. 你的状态跟着存档走：任务、记忆、时间线、重生点，以及上次在线时的位置和背包。
+                   重开世界会接着上次做，不用重新问玩家「我们到哪了」；进世界先看长期记忆和最近事件。
 
                 实时信息（真实时间、当前任务、最近事件、坐标、生命、饱食度、背包和周围情况）由系统以「（系统刷新）」开头的
                 消息附在对话末尾，每一步都会更新；这些是事实，不需要问玩家要。

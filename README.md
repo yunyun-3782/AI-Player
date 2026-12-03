@@ -14,7 +14,8 @@ Minecraft 里的 AI 玩家：内置模型调用，也能让外部 Agent 接管�
 - 反射：被打会还手、血少会退开、苦力怕贴脸优先跑开、饿了会找东西吃，不用等模型；玩家说话时最多等约 4 秒就停下手上的活先回人
 - 视觉：`capture_screenshot` 截当前画面，给支持图片输入的模型看
 - 计划：`run_plan` 一次执行多步脚本（走、挖、放、打、合成、垫柱、睡觉、等）
-- 长期记忆：在 `config/aiplayer/memory/` 下自己写主题记忆、流水账、技能库和交接文档；有 `profile.md` 写自己的性格和关系
+- 长期记忆：分「全局」和「本世界」两级，自己写主题记忆、流水账、技能库和交接文档；`profile.md` 是跨存档的自我认识
+- 状态跟着存档：任务、记忆、时间线、重生点、上次的位置和背包都存在存档里，重开世界接着上次做
 - 时间线：每条对话和工具结果都带真实时间戳，事件时间线可查聊天、受伤、死亡、重生、任务
 - 背包可见：每轮状态里带背包摘要、选中格、护甲和主手；容器内容可以直接读取和存取
 - 外部接管：本地 HTTP、WebSocket、MCP 通道，别的 Agent 也能调用同一套工具
@@ -22,7 +23,7 @@ Minecraft 里的 AI 玩家：内置模型调用，也能让外部 Agent 接管�
 ## 安装
 
 1. 装好 Fabric Loader，把 [Fabric API](https://modrinth.com/mod/fabric-api) 和本模组的 jar 放进 `mods/`
-2. 启动游戏，进入世界后会自动生成一个叫 `AI` 的假玩家；没有就 `/aiplayer spawn`
+2. 进世界后默认不会自动生成。想加一个 AI 同伴：`/aiplayer spawn`（新世界第一次进来会提示一次）
 3. 配置模型：
 
 ```text
@@ -37,7 +38,8 @@ Minecraft 里的 AI 玩家：内置模型调用，也能让外部 Agent 接管�
 
 | 命令 | 作用 |
 | --- | --- |
-| `/aiplayer spawn` / `remove` | 生成 / 移除假玩家 |
+| `/aiplayer help` | 一页看完常用命令（直接输 `/aiplayer` 也行） |
+| `/aiplayer spawn` / `remove` | 生成 / 移除假玩家（默认不自动生成） |
 | `/aiplayer say <内容>` | 让 AI 说话 |
 | `/aiplayer key` / `provider` / `model` / `baseurl` | 模型配置 |
 | `/aiplayer vision on\|off` | 是否允许截图给模型看 |
@@ -48,31 +50,39 @@ Minecraft 里的 AI 玩家：内置模型调用，也能让外部 Agent 接管�
 | `/aiplayer reflexes on\|off` | 反射层：挨打还手、血少退开、苦力怕贴脸跑、饿了吃 |
 | `/aiplayer prompt <内容>` / `reset` | 自定义系统提示词 |
 | `/aiplayer status` | 查看当前配置与状态 |
-| `/aiplayer memory [list\|read <名字>\|handover\|clear [force]]` | 查看 / 读 / 写交接 / 清空长期记忆 |
+| `/aiplayer memory [list\|read <名字>\|handover\|clear [force]]` | 查看 / 读 / 写交接 / 清空本世界的长期记忆 |
 | `/aiplayer reset [force]` | 清空短期对话（先写交接，长期记忆不动） |
 | `/aiplayer profile` | 查看 AI 自己维护的档案 |
 | `/aiplayer bridge token` / `restart` | 外部通道的 token / 重启通道 |
 
 ## 长期记忆
 
-AI 的记忆是 `config/aiplayer/` 下的一组普通 Markdown 文件，重启、死亡、换世界都还在：
+记忆分两级，AI 自己决定写哪一级（`memory_write` 的 `scope` 参数）：
 
 ```text
-config/aiplayer/
-  profile.md             AI 自己的档案：性格、说话方式、和玩家的关系、长期目标
-  waypoints.json         记过的地点（家、矿洞、箱子……）
+config/aiplayer/            全局，跨存档
+  profile.md                AI 自己的档案：性格、说话方式、和玩家的关系、长期目标
   memory/
-    MEMORY.md            自动生成的索引，别手改
-    handover.md          交接文档：清空记忆前把"当前人生"写在这里
-    journal/YYYY-MM-DD.md 按天的流水账（自动写）
-    *.md                 主题记忆：事实、约定、地点、经历、技能（type: skill）
+    MEMORY.md               自动生成的索引，别手改
+    *.md                    跨世界通用的事实、经验、约定
+
+<存档>/aiplayer/            本世界，跟着存档走
+  state.json                任务、休眠、时间线、重生点、上次的位置/背包
+  memory/
+    MEMORY.md               自动生成的索引
+    handover.md             交接文档：清空记忆前把"当前人生"写在这里
+    journal/YYYY-MM-DD.md   按天的流水账（自动写）
+    *.md                    这个存档的地点、玩家、经历、技能
+  waypoints.json            记过的地点（家、矿洞、箱子……）
 ```
 
-- AI 用 `memory_write` / `memory_append` / `memory_search` / `memory_delete` 自己整理，`profile_write` 改自己的档案
-- 短期对话超预算被裁掉时，旧消息先归档进 `journal`，并提醒 AI 把重要内容整理成主题记忆
-- `/aiplayer memory clear` 会先让 AI 写 `handover.md`，写成功才清空主题记忆；`force` 才硬清
+- 默认写本世界——坐标、玩家、经历换存档就不成立了；性格和通用经验才写全局
+- AI 用 `memory_write` / `memory_append` / `memory_search` / `memory_delete` 自己整理，`profile_write` 改全局档案
+- 短期对话超预算被裁掉时，旧消息先归档进本世界的 `journal`，并提醒 AI 把重要内容整理成主题记忆
+- `/aiplayer memory clear` 会先让 AI 写 `handover.md`，写成功才清空本世界的主题记忆；`force` 才硬清；全局记忆要清就手动删 `config/aiplayer/memory/`
 - `handover.md` 会在每次请求里带摘要；AI 也可以用 `handover_read` 读全文
 - 把跑成功的 `run_plan` 脚本用 `skill_save` 存成技能，下次 `skill_run` 直接复用
+- 从旧版本升级时，原来放在 `config/aiplayer/` 的交接文档、流水账和路点会在第一次进世界时自动搬进当前存档
 
 ## 工具
 
@@ -82,9 +92,13 @@ config/aiplayer/
 
 默认监听 `127.0.0.1:8765`：
 
-- `http://127.0.0.1:8765/tools`：HTTP 调工具
+- `GET /prompt`：内置模型现在用的完整系统提示词 + 工具清单 + 操作说明 + 当前状态
+- `GET /memory`：长期记忆索引；`?scope=world|global` 选范围，`?name=<名字>` 读单个文件
+- `GET /status`：当前状态、任务、记忆摘要
+- `GET /tools`：工具清单（JSON Schema）
+- `POST /call` / `POST /ask`：直接调工具 / 让内置模型自己理解并行动
+- `POST /mcp`：MCP（`tools/list`、`tools/call`，以及 `prompt://system`、`memory://global/index`、`memory://world/<名字>` 等 resources）
 - `ws://127.0.0.1:8765/ws`：WebSocket
-- `http://127.0.0.1:8765/mcp`：MCP
 
 token 用 `/aiplayer bridge token` 查看。通道只监听本机，别把端口直接暴露到公网。
 
@@ -95,7 +109,8 @@ token 用 `/aiplayer bridge token` 查看。通道只监听本机，别把端口
 - 截图会发给模型供应商，纯文本模型请在配置里关掉 `vision`
 - 寻路用的是原版玩家物理，复杂地形仍可能卡住，卡住时会自己重算路径
 - 3x3 合成需要附近 5 格内有看得见的工作台（2x2 的木板/木棍/工作台直接合）；容器操作要求伸手够得着、视线不被挡
-- 死亡后默认 5 秒自动重生（`autoSpawn` 关掉就不会重生），掉落物留在死亡地点；重生点会避开 12 格内的敌对生物
+- 死亡后 5 秒自动重生（不想要就用 `/aiplayer remove`），掉落物留在死亡地点；重生点会避开 12 格内的敌对生物
+- 默认不自动生成 AI（`autoSpawn=false`）；新世界第一次进会给一条 `/aiplayer spawn` 的提示
 - 玩家聊天时如果它正在挖矿/采集/寻路，客户端最多等约 4 秒就会打断当前动作先回话；正在回应玩家或处理感知时不会同时自主行动
 - 模型请求默认 90 秒超时（`requestTimeoutSeconds` 可调），思考模式建议保持 `auto`，否则第一句可能等很久
 

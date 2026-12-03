@@ -3,6 +3,7 @@ package com.caellab.aiplayer.mc.bot;
 import com.caellab.aiplayer.agent.DamageLog;
 import com.caellab.aiplayer.agent.Timeline;
 import com.caellab.aiplayer.config.AiConfig;
+import com.caellab.aiplayer.mc.AiPlayerMod;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.NonNullList;
@@ -499,7 +500,7 @@ public final class BotController {
             }
         }
         candidates.sort(Comparator.comparingDouble(pos -> pos.distSqr(far)));
-        for (int i = 0; i < Math.min(5, candidates.size()); i++) {
+        for (int i = 0; i < Math.min(2, candidates.size()); i++) {
             BlockPos pos = candidates.get(i);
             if (findPath(origin, pos) != null) {
                 moveTo(pos.getX(), pos.getY(), pos.getZ());
@@ -1085,7 +1086,7 @@ public final class BotController {
             }
         }
         candidates.sort(Comparator.comparingDouble(stand -> stand.distSqr(origin)));
-        for (int i = 0; i < Math.min(10, candidates.size()); i++) {
+        for (int i = 0; i < Math.min(4, candidates.size()); i++) {
             BlockPos stand = candidates.get(i);
             List<BlockPos> found = findPath(origin, stand);
             if (found == null) {
@@ -1324,7 +1325,7 @@ public final class BotController {
             }
         }
         candidates.sort(Comparator.comparingDouble(pos -> pos.distSqr(target)));
-        for (int i = 0; i < Math.min(6, candidates.size()); i++) {
+        for (int i = 0; i < Math.min(3, candidates.size()); i++) {
             BlockPos pos = candidates.get(i);
             if (findPath(origin, pos) != null) {
                 return pos;
@@ -1890,6 +1891,7 @@ public final class BotController {
         if (length < 1.0E-3) {
             return origin;
         }
+        List<BlockPos> candidates = new ArrayList<>();
         for (double distance = Math.min(maxDistance, length); distance >= 6; distance -= 3) {
             int x = origin.getX() + (int) Math.round(dx / length * distance);
             int z = origin.getZ() + (int) Math.round(dz / length * distance);
@@ -1899,10 +1901,18 @@ public final class BotController {
                         continue;
                     }
                     BlockPos candidate = new BlockPos(x, origin.getY() + dy * sign, z);
-                    if (isWalkable(candidate) && findPath(origin, candidate) != null) {
-                        return candidate;
+                    if (isWalkable(candidate)) {
+                        candidates.add(candidate);
                     }
                 }
+            }
+        }
+        candidates.sort(Comparator.comparingDouble(pos -> pos.distSqr(goal)));
+        // 寻路是主线程上的重活，只验证离目标最近的几个，别一次跑上百次
+        for (int i = 0; i < Math.min(6, candidates.size()); i++) {
+            BlockPos candidate = candidates.get(i);
+            if (findPath(origin, candidate) != null) {
+                return candidate;
             }
         }
         return null;
@@ -2390,6 +2400,7 @@ public final class BotController {
                 failure = outcome == null ? "" : outcome.message;
                 break;
             }
+            give(outcome.output);
             made += outcome.output.getCount();
             want -= outcome.output.getCount();
         }
@@ -2734,7 +2745,8 @@ public final class BotController {
         if (sleepResult.left().isPresent()) {
             return "睡不了：" + sleepResult.left().get().getMessage().getString();
         }
-        return "躺下睡了（" + bed.getX() + ", " + bed.getY() + ", " + bed.getZ() + "）";
+        AiPlayerMod.setRespawnPoint(bed, dimensionId());
+        return "躺下睡了（" + bed.getX() + ", " + bed.getY() + ", " + bed.getZ() + "），重生点设在这张床边";
     }
 
     private void give(ItemStack stack) {

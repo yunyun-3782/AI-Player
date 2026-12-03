@@ -1,5 +1,7 @@
 package com.caellab.aiplayer.agent;
 
+import com.caellab.aiplayer.world.WorldState;
+
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
@@ -40,6 +42,34 @@ public final class Timeline {
     /** 换世界 / 重启服务器时清空，免得把上一局的时间线带进来。 */
     public synchronized void clear() {
         events.clear();
+    }
+
+    /** 存进存档状态用的一份拷贝。 */
+    public synchronized List<WorldState.Event> snapshot(int count) {
+        List<Event> list = recent(count);
+        List<WorldState.Event> result = new ArrayList<>(list.size());
+        for (Event event : list) {
+            result.add(new WorldState.Event(event.millis, event.category, event.text));
+        }
+        return result;
+    }
+
+    /** 从存档恢复时间线；旧于两天的丢掉，免得重启后还挂着上一局的事。 */
+    public synchronized void restore(List<WorldState.Event> saved) {
+        events.clear();
+        if (saved == null) {
+            return;
+        }
+        long cutoff = System.currentTimeMillis() - 2L * 24 * 3600 * 1000;
+        for (WorldState.Event event : saved) {
+            if (event == null || event.millis < cutoff || event.text == null || event.text.isBlank()) {
+                continue;
+            }
+            events.addLast(new Event(event.millis, event.category == null ? "" : event.category, event.text));
+        }
+        while (events.size() > MAX_EVENTS) {
+            events.removeFirst();
+        }
     }
 
     /** 最近 n 条，按时间正序。 */

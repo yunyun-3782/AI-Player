@@ -18,7 +18,8 @@ import java.util.Locale;
 
 /**
  * 路点：AI 自己记的"家、矿洞、箱子、玩家基地"这类地点。
- * 存在 config/aiplayer/waypoints.json，跨重启保留；不是记忆文件，但和记忆一起用。
+ * 坐标只在对应的存档里有意义，所以默认存在 &lt;存档&gt;/aiplayer/waypoints.json；
+ * 老版本放在 config/aiplayer/waypoints.json，第一次挂存档时会自动搬过去。
  */
 public final class WaypointStore {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
@@ -26,16 +27,50 @@ public final class WaypointStore {
     }.getType();
     private static WaypointStore instance;
 
-    private final Path file;
+    private final Path legacyFile;
+    private Path file;
     private final List<Waypoint> waypoints = new ArrayList<>();
 
     private WaypointStore(Path configDir) {
-        this.file = configDir.resolve("aiplayer").resolve("waypoints.json");
+        this.legacyFile = configDir.resolve("aiplayer").resolve("waypoints.json");
+        this.file = legacyFile;
         load();
     }
 
     public static synchronized void init(Path configDir) {
         instance = new WaypointStore(configDir);
+    }
+
+    /** 世界加载后调一次：路点换成这个存档自己的。 */
+    public static synchronized void attachWorld(Path worldDir) {
+        if (instance != null) {
+            instance.useWorld(worldDir.resolve("aiplayer").resolve("waypoints.json"));
+        }
+    }
+
+    public static synchronized void detachWorld() {
+        if (instance != null && !instance.file.equals(instance.legacyFile)) {
+            instance.file = instance.legacyFile;
+            instance.waypoints.clear();
+            instance.load();
+        }
+    }
+
+    private void useWorld(Path target) {
+        if (target.equals(file)) {
+            return;
+        }
+        try {
+            if (!Files.isRegularFile(target) && Files.isRegularFile(legacyFile)) {
+                // 第一次挂存档：把以前记在全局的那份搬进来，别让 AI 忘了家在哪
+                Files.createDirectories(target.getParent());
+                Files.move(legacyFile, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException ignored) {
+        }
+        file = target;
+        waypoints.clear();
+        load();
     }
 
     public static synchronized WaypointStore get() {

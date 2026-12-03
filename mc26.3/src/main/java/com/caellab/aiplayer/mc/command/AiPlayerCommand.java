@@ -25,6 +25,10 @@ public final class AiPlayerCommand {
     public static void register() {
         CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) ->
                 dispatcher.register(Commands.literal("aiplayer")
+                            .executes(context -> {
+                            help(context.getSource());
+                            return 1;
+                        })
                         .then(Commands.literal("help")
                                 .executes(context -> {
                                     help(context.getSource());
@@ -202,6 +206,17 @@ public final class AiPlayerCommand {
                                     say(context.getSource(), AiPlayerMod.setInvulnerable(false));
                                     return 1;
                                 })))
+                        .then(Commands.literal("respawn")
+                                .executes(context -> {
+                                    say(context.getSource(), AiPlayerMod.respawnInfo());
+                                    return 1;
+                                })
+                                .then(Commands.literal("clear")
+                                        .requires(AiPlayerCommand::canUse)
+                                        .executes(context -> {
+                                            say(context.getSource(), AiPlayerMod.clearRespawnPoint());
+                                            return 1;
+                                        })))
                         .then(Commands.literal("thinking")
                                 .requires(AiPlayerCommand::canUse)
                                 .executes(context -> {
@@ -230,7 +245,36 @@ public final class AiPlayerCommand {
                                     config.save();
                                     say(context.getSource(), "思考模式：off（不想了，最快）");
                                     return 1;
-                                })))
+                                }))
+                                .then(Commands.literal("effort")
+                                        .executes(context -> {
+                                            say(context.getSource(), "思考强度：" + AiConfig.get().reasoningEffort
+                                                    + "（minimal / low / medium / high / max，越靠后想得越深）");
+                                            return 1;
+                                        })
+                                        .then(Commands.argument("level", StringArgumentType.word())
+                                                .suggests((context, builder) -> {
+                                                    for (String level : new String[]{"minimal", "low", "medium", "high", "max"}) {
+                                                        builder.suggest(level);
+                                                    }
+                                                    return builder.buildFuture();
+                                                })
+                                                .executes(context -> {
+                                                    String level = StringArgumentType.getString(context, "level")
+                                                            .toLowerCase(java.util.Locale.ROOT);
+                                                    if (!level.equals("minimal") && !level.equals("low")
+                                                            && !level.equals("medium") && !level.equals("high")
+                                                            && !level.equals("max")) {
+                                                        fail(context.getSource(), "档位只有 minimal / low / medium / high / max");
+                                                        return 0;
+                                                    }
+                                                    AiConfig config = AiConfig.get();
+                                                    config.reasoningEffort = level;
+                                                    config.save();
+                                                    say(context.getSource(), "思考强度：" + level
+                                                            + "（各家映射到最接近的档位；不支持细分的会退回 low/high）");
+                                                    return 1;
+                                                }))))
                         .then(Commands.literal("key")
                                 .requires(AiPlayerCommand::canUse)
                                 .then(Commands.argument("key", StringArgumentType.greedyString())
@@ -338,13 +382,13 @@ public final class AiPlayerCommand {
                                     return 1;
                                 })
                                 .then(Commands.literal("list").executes(context -> {
-                                    say(context.getSource(), MemoryStore.get().indexText());
+                                    say(context.getSource(), MemoryStore.get().indexTextAll());
                                     return 1;
                                 }))
                                 .then(Commands.literal("read")
                                         .then(Commands.argument("name", StringArgumentType.word())
                                                 .executes(context -> {
-                                                    say(context.getSource(), MemoryStore.get().read(
+                                                    say(context.getSource(), MemoryStore.get().readAny(
                                                             StringArgumentType.getString(context, "name")));
                                                     return 1;
                                                 })))
@@ -419,7 +463,7 @@ public final class AiPlayerCommand {
             server.execute(() -> {
                 if (MemoryStore.get().handoverModified() > before) {
                     say(source, "交接文档已更新（" + MemoryStore.get().handoverChars()
-                            + " 字）：" + MemoryStore.get().directory().resolve("handover.md"));
+                            + " 字）：" + MemoryStore.get().worldDirectory().resolve("handover.md"));
                 } else {
                     fail(source, "交接文档没写成" + (error == null ? "" : "：" + error.getMessage())
                             + "。先确认 API Key 和模型可用");
@@ -448,12 +492,12 @@ public final class AiPlayerCommand {
                 int chars = MemoryStore.get().handoverChars();
                 int min = AiConfig.get().memory.handoverMinChars;
                 if (written && chars >= min) {
-                    say(source, MemoryStore.get().clear());
-                    say(source, "交接文档保留在 " + MemoryStore.get().directory().resolve("handover.md")
+                    say(source, MemoryStore.get().clear(MemoryStore.Scope.WORLD));
+                    say(source, "交接文档保留在 " + MemoryStore.get().worldDirectory().resolve("handover.md")
                             + "（" + chars + " 字）");
                 } else if (force) {
                     fail(source, "交接没写成或太短（" + chars + " 字），按 force 直接清空");
-                    say(source, MemoryStore.get().clear());
+                    say(source, MemoryStore.get().clear(MemoryStore.Scope.WORLD));
                 } else if (written) {
                     fail(source, "交接文档只有 " + chars + " 字，太短了（至少 " + min
                             + " 字）。让它再写详细点，或者用 /aiplayer memory clear force");
@@ -504,32 +548,15 @@ public final class AiPlayerCommand {
     }
 
     private static void help(CommandSourceStack source) {
-        say(source, "AI Player 帮助（/aiplayer ...）");
-        say(source, "help — 显示这份帮助");
-        say(source, "spawn — 在附近地表生成 AI 玩家（默认离你 6~16 格，不会叠在你身上）");
-        say(source, "remove — 收回 AI 玩家（所有玩家都能用）");
-        say(source, "say <文字> — 让 AI 玩家做事或说话");
-        say(source, "name <名字> — 给 AI 玩家改名（1~16 字，在线立即生效）");
-        say(source, "prompt [文字|reset] — 自定义系统提示词（支持 {bot}、{state}）");
-        say(source, "vision [on|off] — 图片输入开关；切换预设模型时会自动同步");
-        say(source, "status — 查看模型、Bot、外部通道状态");
-        say(source, "memory [list|read <名字>|handover|clear [force]] — 长期记忆：查看/读/写交接/清空（清空前先让 AI 写交接）");
-        say(source, "reset [force] — 清空短期对话（同样先写交接；长期记忆和档案不动）");
-        say(source, "profile — 查看 AI 自己维护的档案 config/aiplayer/profile.md");
-        say(source, "autonomy on|off — 自主行动开关");
-        say(source, "invulnerable on|off — 无敌开关，改完立即生效（被打死会 5 秒后重生成）");
-        say(source, "perception on|off — 周围感知：怪靠近、玩家挨打/走远时主动告诉 AI");
-        say(source, "thinking [auto|on|off] — 思考模式；auto 只有玩家直接下指令的第一轮思考，自主行动/续跑/聊天不思考");
-        say(source, "reflexes on|off — 反射层：挨打还手、血少退开、苦力怕贴脸跑、饿了吃");
-        say(source, "provider [id] — 列出/切换供应商预设（DeepSeek、OpenAI、Anthropic、Gemini、Kimi、GLM、千问、xAI、Mistral、Groq、硅基流动、OpenRouter）");
-        say(source, "model [id] — 列出当前供应商的预设模型，或直接换模型");
-        say(source, "key <Key> / baseurl <URL> — 设置 Key / 自定义地址");
-        say(source, "bridge token|restart — 外部通道 token / 重启");
-        say(source, "权限：单人/局域网所有命令可用；专用服务器需要 OP");
-        say(source, "外部接入：POST /ask {text}、POST /mcp（MCP）、GET /tools、POST /call、WS /ws");
-        say(source, "可用能力：截图、移动、挖掘、放置、攻击、背包与装备、容器存取、合成、床、逃跑、垫柱、时间线、路点、记忆与技能、idle 休眠…");
-        say(source, "配置文件 config/aiplayer.json：autoSpawn / invulnerable / autonomy / thinking / vision / systemPrompt / botName / maxToolRounds / taskMaxMinutes / statusInventory / memory");
-        say(source, "记忆目录 config/aiplayer/memory/：MEMORY.md 索引、handover.md 交接、journal/ 流水账、主题 .md；档案 config/aiplayer/profile.md");
+        say(source, "AI Player —— 一个会自己玩的假玩家（默认不自动生成）");
+        say(source, "/aiplayer spawn — 叫它出来");
+        say(source, "/aiplayer say <话> — 跟它说话、让它做事");
+        say(source, "/aiplayer status — 它现在在干嘛、用的什么模型");
+        say(source, "/aiplayer memory — 它记住的东西（全局 + 本世界）");
+        say(source, "/aiplayer reset — 清掉这次的短期对话（记忆还在）");
+        say(source, "/aiplayer remove — 让它下线");
+        say(source, "设置：key <Key> / provider / model / name / prompt / vision / autonomy / perception / reflexes / thinking / invulnerable / respawn");
+        say(source, "外部 Agent：bridge token 拿 token，GET /prompt 看完整提示词，GET /memory 读记忆，POST /mcp 走 MCP");
     }
 
     private static void say(CommandSourceStack source, String message) {

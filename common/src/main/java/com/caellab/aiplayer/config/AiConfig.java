@@ -50,6 +50,11 @@ public final class AiConfig {
     /** 思考强度：high / max。 */
     public String reasoningEffort = "high";
     public String botName = "AI";
+    /** AI 自己选的重生点；dimension 为空表示没设，死了回世界出生点。 */
+    public String respawnDimension = "";
+    public int respawnX;
+    public int respawnY;
+    public int respawnZ;
     /** 自定义系统提示词。空 = 用内置模板；支持 {bot} 和 {state} 占位符。 */
     public String systemPrompt = "";
     /** 当前模型是否支持图片输入。纯文本模型（如 deepseek-v4-pro）请关掉，否则截图会报错。 */
@@ -57,8 +62,8 @@ public final class AiConfig {
     /** 每轮状态里带一份背包摘要（快捷栏、护甲、主要物品），不然模型看不见自己有什么。 */
     public boolean statusInventory = true;
     public boolean autoRespond = true;
-    /** 开服就自动生成一个 AI 玩家。 */
-    public boolean autoSpawn = true;
+    /** 进世界就自动生成一个 AI 玩家。默认关：新世界第一次进会给一条「怎么召唤」的提示，要不要加由玩家决定。 */
+    public boolean autoSpawn = false;
     /** 假玩家是否无敌。默认关：能被打死、会掉血、摔落也有伤害，才像一起玩的人。 */
     public boolean invulnerable = false;
     /** 自主行动：没人说话时也自己看看世界、做点安全的小事。 */
@@ -158,6 +163,7 @@ public final class AiConfig {
         if (bridge.port < 1 || bridge.port > 65535) bridge.port = 8765;
         if (botName == null || botName.isBlank()) botName = "AI";
         if (botName.length() > 16) botName = botName.substring(0, 16);
+        if (respawnDimension == null) respawnDimension = "";
         if (systemPrompt == null) systemPrompt = "";
         if (thinking == null || thinking.isBlank()) thinking = "auto";
         thinking = thinking.trim().toLowerCase(java.util.Locale.ROOT);
@@ -166,7 +172,9 @@ public final class AiConfig {
         }
         if (reasoningEffort == null || reasoningEffort.isBlank()) reasoningEffort = "high";
         reasoningEffort = reasoningEffort.trim().toLowerCase(java.util.Locale.ROOT);
-        if (!reasoningEffort.equals("high") && !reasoningEffort.equals("max")) {
+        if (!reasoningEffort.equals("minimal") && !reasoningEffort.equals("low")
+                && !reasoningEffort.equals("medium") && !reasoningEffort.equals("high")
+                && !reasoningEffort.equals("max")) {
             reasoningEffort = "high";
         }
         if (maxTokens < 256) maxTokens = 4096;

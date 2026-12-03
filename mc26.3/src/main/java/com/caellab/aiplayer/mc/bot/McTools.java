@@ -246,8 +246,17 @@ public final class McTools {
                         prop("z", "整数，方块 z")), "x", "y", "z"),
                 args -> done(controller().useBlock(intArg(args, "x"), intArg(args, "y"), intArg(args, "z")))));
 
-        registry.register(tool("sleep", "天黑了的话找附近的床躺下睡到天亮；白天会拒绝。", false,
+        registry.register(tool("sleep", "天黑了的话找附近的床躺下睡到天亮；白天会拒绝。睡床会把重生点设在床边。", false,
                 schema(new JsonObject()), args -> done(controller().sleep())));
+
+        registry.register(tool("set_respawn", "把当前位置设为你的重生点（像玩家的床）。以后死了会在这里重生；"
+                + "选一个安全、你愿意回来的地方（家、基地、床边）。", false,
+                schema(new JsonObject()),
+                args -> done(AiPlayerMod.setRespawnPoint(controller().bot().blockPosition(),
+                        controller().dimensionId()))));
+
+        registry.register(tool("clear_respawn", "清掉自己选的重生点，以后死了回世界出生点。", false,
+                schema(new JsonObject()), args -> done(AiPlayerMod.clearRespawnPoint())));
 
         // ------------------------------------------------------------------
         // 容器
@@ -340,7 +349,7 @@ public final class McTools {
                     if (!MemoryStore.ready()) {
                         return done("记忆系统没初始化");
                     }
-                    String text = MemoryStore.get().read(name);
+                    String text = MemoryStore.get().readAny(name);
                     if (text.startsWith("没有这个记忆")) {
                         return done(text);
                     }

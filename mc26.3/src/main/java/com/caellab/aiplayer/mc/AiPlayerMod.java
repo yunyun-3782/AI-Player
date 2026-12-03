@@ -14,29 +14,45 @@ import com.caellab.aiplayer.mc.net.ScreenshotBridge;
 import com.caellab.aiplayer.memory.MemoryStore;
 import com.caellab.aiplayer.memory.WaypointStore;
 import com.caellab.aiplayer.tools.ToolRegistry;
+import com.caellab.aiplayer.world.WorldState;
 import com.google.gson.JsonObject;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
+import com.caellab.aiplayer.mc.net.ScreenshotBridge;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.NbtIo;
+import net.minecraft.nbt.NbtOps;
+import net.minecraft.nbt.Tag;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -62,6 +78,8 @@ public final class AiPlayerMod implements ModInitializer {
     private static long lastChatInterrupt;
     /** 上一次死亡的现场，重生后交给 AI，别让它装没死过。 */
     private static String lastDeathInfo;
+    /** 本次生成的坐标来源提示，重生事件里带给 AI。 */
+    private static String spawnNote = "";
     private static boolean deathHandled;
     private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm:ss");
 
@@ -80,8 +98,17 @@ public final class AiPlayerMod implements ModInitializer {
 
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
             SERVER = server;
+            // 状态跟着存档走：换世界就是新的一份记忆、路点、任务和时间线
+            Path worldDir = server.getWorldPath(LevelResource.ROOT);
+            WorldState.init(worldDir);
+            MemoryStore.attachWorld(worldDir);
+            WaypointStore.attachWorld(worldDir);
             Timeline.get().clear();
+            Timeline.get().restore(WorldState.get().timeline);
             Timeline.get().record("server", "服务器启动");
+            migrateRespawnFromConfig();
+            restoreRest(server);
+
             TOOLS = McTools.create();
             AGENT = new AiAgent(new LlmClient(AiConfig::get), new Host(server), AiConfig::get);
             BRIDGE = new BridgeServer(AiConfig::get, TOOLS, AiPlayerMod::worldState,
@@ -92,13 +119,42 @@ public final class AiPlayerMod implements ModInitializer {
                         }
                         wake();
                         return agent.askForReply(text);
-                    });
+                    },
+                    () -> AGENT == null ? "" : AGENT.promptText());
+            BridgeServer.setVersion(FabricLoader.getInstance().getModContainer(MOD_ID)
+                    .map(container -> container.getMetadata().getVersion().getFriendlyString())
+                    .orElse("dev"));
             BRIDGE.start();
+            WorldState state = WorldState.get();
+            if (state.task != null && !state.task.isBlank()) {
+                AGENT.restoreTask(state.task, state.taskSince);
+            }
             nextAutonomyTick = server.getTickCount()
                     + 20L * Math.max(5, AiConfig.get().autonomyIntervalSeconds);
             if (AiConfig.get().autoSpawn) {
-                spawnBot(server, server.overworld(), server.overworld().getRespawnData().pos());
+                spawnAtRespawnPoint(server, false);
             }
+        });
+
+        ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
+            // 不再自动生成：新世界第一次有人进来时，告诉玩家怎么召唤
+            if (AiConfig.get().autoSpawn || BOT != null || !WorldState.ready()) {
+                return;
+            }
+            WorldState state = WorldState.get();
+            if (state.hintShown) {
+                return;
+            }
+            state.hintShown = true;
+            state.save();
+            ServerPlayer player = handler.getPlayer();
+            player.sendSystemMessage(Component.literal("[AI Player] ").withStyle(ChatFormatting.AQUA)
+                    .append(Component.literal("想叫一个 AI 同伴出来：").withStyle(ChatFormatting.WHITE))
+                    .append(Component.literal("/aiplayer spawn").withStyle(ChatFormatting.YELLOW)));
+            player.sendSystemMessage(Component.literal("第一次用先填 Key：").withStyle(ChatFormatting.GRAY)
+                    .append(Component.literal("/aiplayer key <API Key>").withStyle(ChatFormatting.YELLOW))
+                    .append(Component.literal("，其它设置看 ").withStyle(ChatFormatting.GRAY))
+                    .append(Component.literal("/aiplayer help").withStyle(ChatFormatting.YELLOW)));
         });
 
         ServerTickEvents.END_SERVER_TICK.register(server -> {
@@ -110,15 +166,23 @@ public final class AiPlayerMod implements ModInitializer {
             tickAutonomy(server);
             tickChat(server);
             tickPerception(server);
+            // 每 10 秒把任务/时间线/位置落一次盘，崩了也不至于全丢
+            if (server.getTickCount() % 200 == 0) {
+                saveWorldState();
+            }
         });
 
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+            saveWorldState();
             if (BRIDGE != null) {
                 BRIDGE.stop();
             }
             if (CONTROLLER != null) {
                 CONTROLLER.shutdown();
             }
+            MemoryStore.detachWorld();
+            WaypointStore.detachWorld();
+            WorldState.detach();
             BOT = null;
             CONTROLLER = null;
             AGENT = null;
@@ -254,6 +318,165 @@ public final class AiPlayerMod implements ModInitializer {
         return Math.max(0, (idleUntilTick - SERVER.getTickCount()) / 20L);
     }
 
+    // ------------------------------------------------------------------
+    // 存档状态：任务、休眠、时间线、位置和背包
+    // ------------------------------------------------------------------
+
+    /** 老版本把重生点存在全局配置里，第一次挂存档时迁进去，之后不再串档。 */
+    private static void migrateRespawnFromConfig() {
+        WorldState state = WorldState.get();
+        AiConfig config = AiConfig.get();
+        if (!state.hasRespawn() && config.respawnDimension != null && !config.respawnDimension.isBlank()) {
+            state.respawnDimension = config.respawnDimension;
+            state.respawnX = config.respawnX;
+            state.respawnY = config.respawnY;
+            state.respawnZ = config.respawnZ;
+            state.save();
+        }
+        if (config.respawnDimension != null && !config.respawnDimension.isBlank()) {
+            config.respawnDimension = "";
+            config.save();
+        }
+    }
+
+    /** 上次下线时还在休眠的话，接着睡到点。 */
+    private static void restoreRest(MinecraftServer server) {
+        long remain = WorldState.get().restUntil - System.currentTimeMillis();
+        idleUntilTick = remain > 0 ? server.getTickCount() + remain / 50L : 0;
+    }
+
+    /** 把任务、休眠、时间线、位置和背包落盘；关服和每 10 秒都会调。 */
+    public static void saveWorldState() {
+        if (!WorldState.ready()) {
+            return;
+        }
+        WorldState state = WorldState.get();
+        AiAgent agent = AGENT;
+        state.task = agent == null ? null : agent.taskText();
+        state.taskSince = agent == null ? 0L : agent.taskSince();
+        state.restUntil = isResting() ? System.currentTimeMillis() + restRemainingSeconds() * 1000L : 0L;
+        state.setTimeline(Timeline.get().snapshot(160));
+        AiPlayerEntity bot = BOT;
+        if (bot != null && !bot.isRemoved() && !bot.isDeadOrDying()) {
+            state.bot = snapshotBot(bot);
+        }
+        state.save();
+    }
+
+    private static WorldState.BotSnapshot snapshotBot(AiPlayerEntity bot) {
+        WorldState.BotSnapshot snap = new WorldState.BotSnapshot();
+        snap.name = bot.getName().getString();
+        snap.dimension = bot.level().dimension().identifier().toString();
+        snap.x = bot.getX();
+        snap.y = bot.getY();
+        snap.z = bot.getZ();
+        snap.yaw = bot.getYRot();
+        snap.pitch = bot.getXRot();
+        snap.health = bot.getHealth();
+        snap.maxHealth = bot.getMaxHealth();
+        snap.food = bot.getFoodData().getFoodLevel();
+        snap.saturation = bot.getFoodData().getSaturationLevel();
+        Inventory inventory = bot.getInventory();
+        snap.selectedSlot = inventory.getSelectedSlot();
+        for (int i = 0; i < inventory.getContainerSize(); i++) {
+            ItemStack stack = inventory.getItem(i);
+            if (stack.isEmpty()) {
+                continue;
+            }
+            WorldState.Item item = new WorldState.Item(
+                    BuiltInRegistries.ITEM.getKey(stack.getItem()).toString(), stack.getCount(), i);
+            item.data = encodeStack(stack);
+            snap.inventory.add(item);
+        }
+        return snap;
+    }
+
+    /** 物品整份存成 base64 NBT，附魔、名字、容器内容都不会丢。 */
+    private static String encodeStack(ItemStack stack) {
+        try {
+            Tag tag = ItemStack.CODEC.encodeStart(NbtOps.INSTANCE, stack).result().orElse(null);
+            if (!(tag instanceof CompoundTag compound)) {
+                return "";
+            }
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            try (DataOutputStream out = new DataOutputStream(bytes)) {
+                NbtIo.write(compound, out);
+            }
+            return Base64.getEncoder().encodeToString(bytes.toByteArray());
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    private static ItemStack decodeStack(WorldState.Item item) {
+        try {
+            if (item.data != null && !item.data.isBlank()) {
+                byte[] bytes = Base64.getDecoder().decode(item.data);
+                CompoundTag tag = NbtIo.read(new DataInputStream(new ByteArrayInputStream(bytes)));
+                if (tag != null) {
+                    ItemStack stack = ItemStack.CODEC.parse(NbtOps.INSTANCE, tag).result().orElse(ItemStack.EMPTY);
+                    if (!stack.isEmpty()) {
+                        return stack;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            var id = Identifier.parse(item.id);
+            var type = BuiltInRegistries.ITEM.getValue(id);
+            if (type == null) {
+                return ItemStack.EMPTY;
+            }
+            return new ItemStack(type, Math.max(1, Math.min(64, item.count)));
+        } catch (Throwable t) {
+            return ItemStack.EMPTY;
+        }
+    }
+
+    /**
+     * 把上次的生命、饱食度和背包接回来。
+     * 背包只在完全空的时候才填，避免把原版 playerdata 已经还原好的附魔冲掉。
+     */
+    private static void restoreSnapshot(AiPlayerEntity bot) {
+        if (!WorldState.ready()) {
+            return;
+        }
+        WorldState.BotSnapshot snap = WorldState.get().bot;
+        if (snap == null) {
+            return;
+        }
+        if (snap.dimension != null && !snap.dimension.isBlank()
+                && !snap.dimension.equals(bot.level().dimension().identifier().toString())) {
+            return;
+        }
+        if (snap.health > 0) {
+            float max = snap.maxHealth > 0 ? snap.maxHealth : bot.getMaxHealth();
+            bot.setHealth(Math.min(max, snap.health));
+        }
+        bot.getFoodData().setFoodLevel(Math.max(0, Math.min(20, snap.food)));
+        bot.getFoodData().setSaturation(Math.max(0, snap.saturation));
+        Inventory inventory = bot.getInventory();
+        boolean empty = true;
+        for (int i = 0; i < inventory.getContainerSize(); i++) {
+            if (!inventory.getItem(i).isEmpty()) {
+                empty = false;
+                break;
+            }
+        }
+        if (empty) {
+            for (WorldState.Item item : snap.inventory) {
+                if (item.slot < 0 || item.slot >= inventory.getContainerSize() || item.count <= 0) {
+                    continue;
+                }
+                inventory.setItem(item.slot, decodeStack(item));
+            }
+        }
+        if (snap.selectedSlot >= 0 && snap.selectedSlot <= 8) {
+            inventory.setSelectedSlot(snap.selectedSlot);
+        }
+    }
+
     /** 没人说话时也自己活动一下；有 API Key 才跑，避免刷失败日志。 */
     private static void tickAutonomy(MinecraftServer server) {
         AiConfig config = AiConfig.get();
@@ -274,7 +497,8 @@ public final class AiPlayerMod implements ModInitializer {
                 + "定下来先用 set_task 记下目标，然后连续调用工具直到完成，做完用 finish_task 收尾。"
                 + "不要反复查看同一个状态，不要只转头看；一步做完就立刻做下一步。"
                 + "需要等方块或怪物变化时才用 wait，不要用 wait 拖时间。"
-                + "不要破坏玩家建筑，不要攻击玩家；没事可做时不用硬找事。", 8);
+                + "不要破坏玩家建筑，不要攻击玩家；没事可做时不用硬找事。"
+                + "找到安全、想经常回来的地方，可以用 set_respawn 把重生点定在那里。", 8);
     }
 
     /** 玩家聊天先攒 2 秒，连着发多条也一起看；由 AI 自己决定回不回、回几条。 */
@@ -299,10 +523,12 @@ public final class AiPlayerMod implements ModInitializer {
             long now = server.getTickCount();
             // 玩家说完 2 秒 + 再等 2 秒还没空：打断长动作（挖矿/采集/寻路/计划），先回人
             if (waiting && now >= chatFlushTick + 40 && now - lastChatInterrupt > 60) {
+                lastChatInterrupt = now;
+                Timeline.get().record("chat", "玩家在说话，先停下手上的动作回应");
+                // 模型还在想就直接掐掉，别让玩家干等
+                agent.interruptForChat();
                 BotController controller = CONTROLLER;
                 if (controller != null) {
-                    lastChatInterrupt = now;
-                    Timeline.get().record("chat", "玩家在说话，先停下手上的动作回应");
                     controller.stop();
                 }
             }
@@ -382,10 +608,11 @@ public final class AiPlayerMod implements ModInitializer {
             return;
         }
         deadTicks = 0;
-        boolean respawn = AiConfig.get().autoSpawn;
+        // 死亡重生跟「开服自动生成」无关：既然已经在世界里，死了就该回来
+        boolean respawn = true;
         removeBot();
         if (respawn) {
-            spawnBot(server, server.overworld(), server.overworld().getRespawnData().pos(), 6, 16, true);
+            spawnAtRespawnPoint(server, true);
         }
     }
 
@@ -405,9 +632,14 @@ public final class AiPlayerMod implements ModInitializer {
                 + ") · " + bot.level().dimension().identifier().getPath()
                 + "；当时背包：" + topInventory(bot);
         lastDeathInfo = detail;
+        // 死了就别再拿旧快照恢复背包，不然等于把掉落物刷回来
+        if (WorldState.ready()) {
+            WorldState.get().bot = null;
+            saveWorldState();
+        }
         if (MemoryStore.ready() && AiConfig.get().memory.enabled) {
             // 自动落一个 deaths.md，索引里每轮都能看到，免得它下次又忘了自己死过
-            MemoryStore.get().append("deaths",
+            MemoryStore.get().append(MemoryStore.Scope.WORLD, "deaths",
                     "[" + LocalDateTime.now().format(CLOCK) + "] " + detail);
         }
         if (AGENT != null) {
@@ -452,6 +684,77 @@ public final class AiPlayerMod implements ModInitializer {
         return spawnBot(server, level, base, 6, 16, false);
     }
 
+    /** AI 自己挑的重生点；睡床或 set_respawn 工具都会写到这里（跟着存档）。 */
+    public static String setRespawnPoint(BlockPos pos, String dimension) {
+        if (!WorldState.ready()) {
+            return "存档状态还没准备好，稍后再试";
+        }
+        WorldState state = WorldState.get();
+        state.respawnDimension = dimension == null ? "" : dimension;
+        state.respawnX = pos.getX();
+        state.respawnY = pos.getY();
+        state.respawnZ = pos.getZ();
+        state.save();
+        Timeline.get().record("respawn", "重生点设在 (" + pos.getX() + ", " + pos.getY() + ", " + pos.getZ()
+                + ") · " + dimension);
+        return "重生点已设在 (" + pos.getX() + ", " + pos.getY() + ", " + pos.getZ() + ") · " + dimension;
+    }
+
+    public static String clearRespawnPoint() {
+        if (!WorldState.ready()) {
+            return "存档状态还没准备好，稍后再试";
+        }
+        WorldState state = WorldState.get();
+        state.respawnDimension = "";
+        state.save();
+        return "已清掉自己选的重生点，以后死了回世界出生点";
+    }
+
+    public static String respawnInfo() {
+        if (!WorldState.ready()) {
+            return "重生点：存档还没加载";
+        }
+        WorldState state = WorldState.get();
+        if (!state.hasRespawn()) {
+            return "重生点：没设，死了回世界出生点。用 set_respawn 或睡床可以自己选";
+        }
+        return "重生点：(" + state.respawnX + ", " + state.respawnY + ", " + state.respawnZ
+                + ") · " + state.respawnDimension;
+    }
+
+    /** 死亡/开服自动生成：优先回到 AI 自己选的重生点，其次回上次下线的地方。 */
+    private static void spawnAtRespawnPoint(MinecraftServer server, boolean afterDeath) {
+        WorldState state = WorldState.ready() ? WorldState.get() : null;
+        if (state != null && state.hasRespawn()) {
+            for (ServerLevel level : server.getAllLevels()) {
+                if (!level.dimension().identifier().toString().equals(state.respawnDimension)) {
+                    continue;
+                }
+                spawnNote = "（回到你自己设的重生点；想换地方用 set_respawn 或睡床）";
+                BlockPos base = new BlockPos(state.respawnX, state.respawnY, state.respawnZ);
+                spawnBot(server, level, base, 0, 4, afterDeath);
+                return;
+            }
+            spawnNote = "（原重生点所在维度已经找不到了，这次回世界出生点）";
+        } else if (state != null && state.bot != null && !afterDeath
+                && state.bot.dimension != null && !state.bot.dimension.isBlank()) {
+            // 没有重生点但有上次下线的位置：接着在那儿上线
+            for (ServerLevel level : server.getAllLevels()) {
+                if (!level.dimension().identifier().toString().equals(state.bot.dimension)) {
+                    continue;
+                }
+                spawnNote = "（接着上次下线的地方上线）";
+                BlockPos base = BlockPos.containing(state.bot.x, state.bot.y, state.bot.z);
+                spawnBot(server, level, base, 0, 4, false);
+                return;
+            }
+        } else {
+            spawnNote = "（还没设过重生点，这次回世界出生点；用 set_respawn 或睡床可以自己选）";
+        }
+        spawnBot(server, server.overworld(), server.overworld().getRespawnData().pos(), 6, 16, afterDeath);
+    }
+
+
     public static String spawnBot(MinecraftServer server, ServerLevel level, BlockPos base,
                                   int minDistance, int maxDistance) {
         return spawnBot(server, level, base, minDistance, maxDistance, false);
@@ -471,24 +774,37 @@ public final class AiPlayerMod implements ModInitializer {
         AiPlayerEntity bot = AiPlayerEntity.create(server, level, AiConfig.get().botName, pos, 0f);
         bot.setPermanentlyInvulnerable(AiConfig.get().invulnerable);
         BOT = bot;
+        if (!afterDeath) {
+            // 接着上次的生命、饱食度和背包；死亡重生不恢复，免得把掉落物刷回来
+            restoreSnapshot(bot);
+        }
         CONTROLLER = new BotController(server, bot);
         wake();
         if (AGENT != null) {
             String detail = "位置 (" + surface.getX() + ", " + surface.getY() + ", " + surface.getZ()
                     + ") · " + level.dimension().identifier().getPath();
             if (afterDeath) {
-                AGENT.onRespawn(detail + (lastDeathInfo == null ? "" : "。\n上次死亡：" + lastDeathInfo));
+                String note = spawnNote.isBlank() ? "" : "\n" + spawnNote;
+                AGENT.onRespawn(detail + note + (lastDeathInfo == null ? "" : "。\n上次死亡：" + lastDeathInfo));
             } else {
                 AGENT.onJoin(detail);
             }
         }
         lastDeathInfo = null;
+        spawnNote = "";
+        if (AGENT != null && AGENT.hasTask()) {
+            AGENT.resumeTask();
+        }
         return "已生成 AI 玩家 " + AiConfig.get().botName
                 + " @ (" + surface.getX() + ", " + surface.getY() + ", " + surface.getZ() + ")";
     }
 
     /** 在参考点周围找一个真正的地表位置，避免钻进洞穴或和玩家重叠。 */
     private static BlockPos findSurfaceSpawn(ServerLevel level, BlockPos base, int minDistance, int maxDistance) {
+        // 重生点/原地重生成：先认准存下来的那一格，地下基地也能回得去
+        if (maxDistance <= 4 && isStandable(level, base) && !hasHostilesNear(level, base, 12)) {
+            return base;
+        }
         for (int radius = Math.max(0, minDistance); radius <= maxDistance; radius++) {
             int steps = radius <= 0 ? 1 : Math.max(12, radius * 8);
             for (int i = 0; i < steps; i++) {
@@ -557,6 +873,8 @@ public final class AiPlayerMod implements ModInitializer {
         if (BOT == null) {
             return "还没有 AI 玩家";
         }
+        // 手动收回时把位置和背包存下来，下次召唤还能接上
+        saveWorldState();
         AiPlayerEntity bot = BOT;
         BOT = null;
         if (CONTROLLER != null) {
@@ -627,12 +945,20 @@ public final class AiPlayerMod implements ModInitializer {
         if (MemoryStore.ready()) {
             sb.append("\n记忆：").append(MemoryStore.get().stats().replace("\n", "；"));
         }
+        if (WorldState.ready()) {
+            sb.append("\n存档状态：").append(WorldState.get().file());
+            String goal = AGENT == null ? "" : AGENT.taskText();
+            if (goal != null && !goal.isBlank()) {
+                sb.append("（任务：").append(goal).append("）");
+            }
+        }
         if (isResting()) {
             sb.append("，休眠中（还剩 ").append(restRemainingSeconds()).append(" 秒）");
         }
         sb.append("\n外部通道：");
         if (BRIDGE != null && BRIDGE.isRunning()) {
-            sb.append("http://").append(BRIDGE.address()).append("/tools（token 用 /aiplayer bridge token 查看）");
+            sb.append("http://").append(BRIDGE.address()).append("/prompt（提示词+操作说明）");
+            sb.append("\n状态/记忆：/status、/memory（token 用 /aiplayer bridge token 查看）");
             sb.append("\nMCP：http://").append(BRIDGE.address()).append("/mcp");
             sb.append("\nWebSocket：ws://").append(BRIDGE.address()).append("/ws");
         } else {

@@ -44,7 +44,7 @@ public final class LlmClient {
 
     /**
      * thinking 为 null 时按配置（auto 视为开），TRUE/FALSE 强制开/关。
-     * 只有 DeepSeek 系接口认这个参数，别的供应商原样跳过。
+     * 开的时候按配置的 reasoningEffort 给各家映射对应的思考强度参数。
      */
     public CompletableFuture<LlmResponse> chat(String systemPrompt, List<ChatMessage> history, List<ToolSpec> tools,
                                                Boolean thinking) {
@@ -108,11 +108,8 @@ public final class LlmClient {
                 });
     }
 
-    /** DeepSeek 的思考开关；别的供应商不认，直接不开。 */
+    /** 思考开关：明确配了 off 才关；供应商能不能真关，由请求体映射兜底。 */
     private static boolean resolveThinking(AiConfig cfg, Boolean thinking) {
-        if (!supportsThinking(cfg)) {
-            return false;
-        }
         if (thinking != null) {
             return thinking;
         }
@@ -120,14 +117,169 @@ public final class LlmClient {
         return !"off".equals(mode);
     }
 
-    private static boolean supportsThinking(AiConfig cfg) {
-        String provider = cfg.provider == null ? "" : cfg.provider.toLowerCase(java.util.Locale.ROOT);
-        String base = cfg.baseUrl == null ? "" : cfg.baseUrl.toLowerCase(java.util.Locale.ROOT);
-        return provider.contains("deepseek") || base.contains("deepseek");
+    /** 统一强度档位：minimal / low / medium / high / max。 */
+    private static String effort(AiConfig cfg) {
+        String level = cfg.reasoningEffort == null ? "" : cfg.reasoningEffort.trim().toLowerCase(java.util.Locale.ROOT);
+        if (level.equals("minimal") || level.equals("low") || level.equals("medium")
+                || level.equals("high") || level.equals("max")) {
+            return level;
+        }
+        return "high";
     }
 
-    private static String effort(AiConfig cfg) {
-        return "max".equalsIgnoreCase(cfg.reasoningEffort == null ? "" : cfg.reasoningEffort.trim()) ? "max" : "high";
+    private static String providerOf(AiConfig cfg) {
+        return cfg.provider == null ? "" : cfg.provider.toLowerCase(java.util.Locale.ROOT);
+    }
+
+    private static String modelOf(AiConfig cfg) {
+        return cfg.model == null ? "" : cfg.model.toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /**
+     * 各家思考强度参数名和档位都不一样，这里按供应商映射（文档核对日期 2026-12）。
+     * 只给明确支持的供应商发；custom/未知端点不发，免得兼容层直接 400。
+     */
+    private static void applyOpenAiReasoning(JsonObject body, AiConfig cfg, boolean think) {
+        String level = effort(cfg);
+        String provider = providerOf(cfg);
+        String model = modelOf(cfg);
+        switch (provider) {
+            case "deepseek" -> body.addProperty("reasoning_effort", think ? deepSeekEffort(level) : "none");
+            case "openai" -> body.addProperty("reasoning_effort", think ? level : "none");
+            // Gemini 3 及以后不能真关思考，off 就落到最轻档
+            case "gemini" -> body.addProperty("reasoning_effort", think ? geminiEffort(level) : "low");
+            case "kimi" -> {
+                if (model.startsWith("kimi-k3")) {
+                    body.addProperty("reasoning_effort", think ? threeLevel(level, "low", "high", "max") : "low");
+                } else if (model.startsWith("kimi-k2.6")) {
+                    thinkingToggle(body, think);
+                }
+                // kimi-k2.7：思考常开且不认强度，别乱发
+            }
+            case "glm" -> {
+                if (model.startsWith("glm-5.4") || model.startsWith("glm-5.3")) {
+                    body.addProperty("reasoning_effort", think ? threeLevel(level, "low", "high", "max") : "low");
+                } else if (model.startsWith("glm-5.2")) {
+                    body.addProperty("reasoning_effort", think ? glm52Effort(level) : "none");
+                } else {
+                    thinkingToggle(body, think);
+                }
+            }
+            case "dashscope", "qwen" -> {
+                body.addProperty("enable_thinking", think);
+                if (think) {
+                    // 用预算比枚举稳：Qwen4/3.8 全系都认，且不会和 reasoning_effort 冲突
+                    body.addProperty("thinking_budget", thinkingBudget(level));
+                }
+            }
+            case "xai" -> body.addProperty("reasoning_effort",
+                    think ? threeLevel(level, "low", "medium", "high") : "low");
+            case "mistral" -> {
+                if (model.contains("large-4") || model.contains("mistral-large-latest")) {
+                    body.addProperty("reasoning_effort",
+                            think ? threeLevel(level, "low", "medium", "high") : "low");
+                } else if (model.contains("medium") || model.contains("small") || model.contains("magistral")) {
+                    // Medium/Small 这类只有 high / none 两档
+                    body.addProperty("reasoning_effort", think ? "high" : "none");
+                }
+                // devstral 等非推理模型不发，免得 400
+            }
+            case "groq" -> {
+                if (model.contains("gpt-oss")) {
+                    body.addProperty("reasoning_effort",
+                            think ? threeLevel(level, "low", "medium", "high") : "low");
+                } else if (model.contains("muse")) {
+                    body.addProperty("reasoning_effort", think ? fourLevel(level) : "low");
+                } else if (model.contains("qwen")) {
+                    body.addProperty("reasoning_effort",
+                            think ? threeLevel(level, "low", "medium", "high") : "none");
+                }
+            }
+            case "siliconflow" -> {
+                body.addProperty("enable_thinking", think);
+                if (think) {
+                    body.addProperty("thinking_budget", thinkingBudget(level));
+                }
+            }
+            case "openrouter" -> {
+                JsonObject reasoning = new JsonObject();
+                reasoning.addProperty("effort", think ? level : "none");
+                body.add("reasoning", reasoning);
+            }
+            default -> {
+                // custom / 未知供应商：不猜，保持原样
+            }
+        }
+    }
+
+    private static void thinkingToggle(JsonObject body, boolean think) {
+        JsonObject thinking = new JsonObject();
+        thinking.addProperty("type", think ? "enabled" : "disabled");
+        body.add("thinking", thinking);
+    }
+
+    private static String deepSeekEffort(String level) {
+        return switch (level) {
+            case "minimal", "low" -> "low";
+            case "max" -> "max";
+            default -> "high";
+        };
+    }
+
+    private static String geminiEffort(String level) {
+        return switch (level) {
+            case "minimal" -> "minimal";
+            case "low" -> "low";
+            case "medium" -> "medium";
+            default -> "high";
+        };
+    }
+
+    /** GLM-5.2 只有 none / high / max 三档。 */
+    private static String glm52Effort(String level) {
+        return switch (level) {
+            case "minimal" -> "none";
+            case "max" -> "max";
+            default -> "high";
+        };
+    }
+
+    /** 低 / 中 / 高三档的供应商。 */
+    private static String threeLevel(String level, String low, String medium, String high) {
+        return switch (level) {
+            case "minimal", "low" -> low;
+            case "medium" -> medium;
+            default -> high;
+        };
+    }
+
+    /** Groq Muse Spark 支持 low / medium / high / xhigh。 */
+    private static String fourLevel(String level) {
+        return switch (level) {
+            case "minimal", "low" -> "low";
+            case "medium" -> "medium";
+            case "high" -> "high";
+            default -> "xhigh";
+        };
+    }
+
+    private static int thinkingBudget(String level) {
+        return switch (level) {
+            case "minimal" -> 1024;
+            case "low" -> 2048;
+            case "medium" -> 4096;
+            case "high" -> 8192;
+            default -> 16384;
+        };
+    }
+
+    private static String anthropicEffort(String level) {
+        return switch (level) {
+            case "minimal", "low" -> "low";
+            case "medium" -> "medium";
+            case "max" -> "max";
+            default -> "high";
+        };
     }
 
     private static String endpoint(AiConfig cfg) {
@@ -229,10 +381,7 @@ public final class LlmClient {
         // 思考模式的思维链也算在 max_tokens 里，给太小会把正常回答挤没
         body.addProperty("max_tokens", think ? Math.max(cfg.maxTokens, 8192) : cfg.maxTokens);
         body.addProperty("stream", false);
-        if (supportsThinking(cfg)) {
-            // none 关闭思考模式；thinking 模式下 temperature 不生效，留着也无害
-            body.addProperty("reasoning_effort", think ? effort(cfg) : "none");
-        }
+        applyOpenAiReasoning(body, cfg, think);
         if (!tools.isEmpty()) {
             JsonArray toolArray = new JsonArray();
             for (ToolSpec tool : tools) {
@@ -315,7 +464,8 @@ public final class LlmClient {
 
         JsonObject body = new JsonObject();
         body.addProperty("model", cfg.model);
-        body.addProperty("max_tokens", cfg.maxTokens);
+        // 思考的思维链也算在 max_tokens 里，给太小会把正常回答挤没
+        body.addProperty("max_tokens", think ? Math.max(cfg.maxTokens, 8192) : cfg.maxTokens);
         body.addProperty("temperature", clamp(cfg.temperature, 0.0, 1.0));
         if (systemPrompt != null && !systemPrompt.isBlank()) {
             JsonObject block = textBlock(systemPrompt);
@@ -324,10 +474,11 @@ public final class LlmClient {
             system.add(block);
             body.add("system", system);
         }
-        if (supportsThinking(cfg)) {
-            JsonObject reasoning = new JsonObject();
-            reasoning.addProperty("effort", think ? effort(cfg) : "none");
-            body.add("reasoning", reasoning);
+        if ("anthropic".equals(providerOf(cfg))) {
+            // Claude 5.x 的思考强度走 output_config.effort；不能再发 reasoning，那个字段不存在
+            JsonObject outputConfig = new JsonObject();
+            outputConfig.addProperty("effort", think ? anthropicEffort(effort(cfg)) : "low");
+            body.add("output_config", outputConfig);
         }
         body.add("messages", messages);
         if (!tools.isEmpty()) {

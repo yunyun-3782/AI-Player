@@ -1,6 +1,7 @@
 package com.caellab.aiplayer.bridge;
 
 import com.caellab.aiplayer.config.AiConfig;
+import com.caellab.aiplayer.memory.MemoryStore;
 import com.caellab.aiplayer.tools.ToolRegistry;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -57,6 +58,8 @@ import java.util.function.Supplier;
 public final class BridgeServer {
     private static final Logger LOG = LoggerFactory.getLogger("aiplayer-bridge");
     private static final AttributeKey<Boolean> AUTHED = AttributeKey.valueOf("aiplayer.authed");
+    /** 模组版本，由各版本入口从 fabric.mod.json 读出来传进来。 */
+    private static String modVersion = "dev";
 
     private final Supplier<AiConfig> config;
     private final ToolRegistry tools;
@@ -64,6 +67,8 @@ public final class BridgeServer {
     private final Executor gameExecutor;
     private final BooleanSupplier busy;
     private final Function<String, CompletableFuture<String>> ask;
+    /** 内置 AI 现在用的完整系统提示词，外部 Agent 可以从 /prompt 拿到同一份。 */
+    private final Supplier<String> prompt;
 
     private final Set<Channel> clients = ConcurrentHashMap.newKeySet();
     private EventLoopGroup boss;
@@ -73,13 +78,14 @@ public final class BridgeServer {
 
     public BridgeServer(Supplier<AiConfig> config, ToolRegistry tools, Supplier<String> worldState,
                         Executor gameExecutor, BooleanSupplier busy,
-                        Function<String, CompletableFuture<String>> ask) {
+                        Function<String, CompletableFuture<String>> ask, Supplier<String> prompt) {
         this.config = config;
         this.tools = tools;
         this.worldState = worldState;
         this.gameExecutor = gameExecutor;
         this.busy = busy;
         this.ask = ask;
+        this.prompt = prompt;
     }
 
     public synchronized void start() {
@@ -152,6 +158,12 @@ public final class BridgeServer {
         return token;
     }
 
+    public static void setVersion(String version) {
+        if (version != null && !version.isBlank()) {
+            modVersion = version;
+        }
+    }
+
     public int clientCount() {
         return clients.size();
     }
@@ -182,12 +194,137 @@ public final class BridgeServer {
         json.addProperty("type", "tools");
         json.addProperty("bot", cfg.botName);
         json.add("tools", tools.descriptors());
-        json.addProperty("instructions", """
-                这是 Minecraft 服务器里的 AI 玩家控制通道。坐标是原版世界坐标（x/y/z，y 是高度）。
-                先用只读工具看清状态再动手；工具结果里的 isError=true 表示这次没成功。
-                近战/挖掘/移动都可能耗时，调用会等结果返回；不要重复调用同一个正在执行的动作。
-                """);
+        json.addProperty("instructions", guideText());
         return json;
+    }
+
+    /** 外部 Agent 的操作说明：怎么连、有哪些接口、规矩是什么。 */
+    private String guideText() {
+        return """
+                这是 Minecraft 服务器里假玩家「%s」的控制通道。坐标是原版世界坐标（x/y/z，y 是高度）。
+                鉴权：token 从游戏内 /aiplayer bridge token 拿，放在 ?token= 或 Authorization: Bearer。
+                只读（先看再动）：
+                  GET  /prompt            完整系统提示词 + 工具清单 + 这份说明
+                  GET  /status            当前状态（含任务、记忆摘要、世界状态）
+                  GET  /memory            长期记忆索引（?scope=world|global，?name=<名字> 读单个文件）
+                  GET  /tools             工具清单（JSON Schema）
+                动作：
+                  POST /call {"name":"...","args":{...}}     直接调用工具，返回结果文本
+                  POST /ask  {"text":"..."}                  让内置模型自己理解并行动，等最终回复
+                  POST /mcp  JSON-RPC 2.0（Streamable HTTP）  标准 MCP：tools/list、tools/call，另有 resources
+                  WS   /ws   hello(token) → 收 tools → call
+                规矩：
+                  1. 先用只读工具 / 先看状态再动手，别凭想象填坐标。
+                  2. 写操作会被「内置 AI 正在忙」挡住，等它这一轮结束再调。
+                  3. 移动、挖掘、攻击要等动作执行完才返回，别重复调用同一个正在执行的动作。
+                  4. 工具结果里 isError=true 表示这次没成功，换方法，不要原样重试。
+                  5. 记忆分两级：world（跟着这个存档，地点/玩家/本世界经历）和 global（跨存档的性格与通用经验）。
+                """.formatted(config.get().botName);
+    }
+
+    /** /prompt：和内置模型同一份系统提示词，外加工具、说明和当前状态。 */
+    private JsonObject promptPayload() {
+        JsonObject json = new JsonObject();
+        json.addProperty("bot", config.get().botName);
+        try {
+            json.addProperty("system", prompt.get());
+        } catch (Throwable t) {
+            json.addProperty("system", "");
+        }
+        json.addProperty("guide", guideText());
+        try {
+            json.addProperty("state", worldState.get());
+        } catch (Throwable t) {
+            json.addProperty("state", "读不到：" + rootMessage(t));
+        }
+        json.add("tools", tools.descriptors());
+        json.add("memory", memorySummary());
+        JsonArray endpoints = new JsonArray();
+        for (String endpoint : new String[]{
+                "GET /prompt", "GET /status", "GET /memory", "GET /tools",
+                "POST /call", "POST /ask", "POST /mcp", "WS /ws"}) {
+            endpoints.add(endpoint);
+        }
+        json.add("endpoints", endpoints);
+        return json;
+    }
+
+    private JsonObject memorySummary() {
+        JsonObject json = new JsonObject();
+        if (!MemoryStore.ready()) {
+            json.addProperty("ready", false);
+            return json;
+        }
+        json.addProperty("ready", true);
+        MemoryStore store = MemoryStore.get();
+        json.addProperty("hasWorld", store.hasWorld());
+        json.addProperty("index", store.indexTextAll());
+        json.addProperty("stats", store.stats());
+        json.addProperty("read", "GET /memory?name=<名字>&scope=world|global");
+        return json;
+    }
+
+    /** /memory：不带 name 返回索引和文件清单，带 name 返回单个记忆全文。 */
+    private void handleMemory(Channel channel, QueryStringDecoder query) {
+        if (!MemoryStore.ready()) {
+            respond(channel, HttpResponseStatus.SERVICE_UNAVAILABLE, error("记忆系统还没初始化"));
+            return;
+        }
+        MemoryStore store = MemoryStore.get();
+        String scopeParam = param(query, "scope");
+        String name = param(query, "name");
+        if (!name.isBlank()) {
+            if (scopeParam.isBlank()) {
+                String text = store.readAny(name);
+                if (text.startsWith("没有这个记忆") || text.startsWith("读不出来")) {
+                    respond(channel, HttpResponseStatus.NOT_FOUND, error(text));
+                    return;
+                }
+                JsonObject json = new JsonObject();
+                json.addProperty("name", name);
+                json.addProperty("scope", "auto");
+                json.addProperty("text", text);
+                respond(channel, HttpResponseStatus.OK, json);
+                return;
+            }
+            MemoryStore.Scope scope = MemoryStore.Scope.parse(scopeParam, MemoryStore.Scope.WORLD);
+            String text = store.read(scope, name);
+            if (text.startsWith("没有这个记忆") || text.startsWith("读不出来")) {
+                respond(channel, HttpResponseStatus.NOT_FOUND, error(text));
+                return;
+            }
+            JsonObject json = new JsonObject();
+            json.addProperty("name", name);
+            json.addProperty("scope", scope == MemoryStore.Scope.WORLD ? "world" : "global");
+            json.addProperty("text", text);
+            respond(channel, HttpResponseStatus.OK, json);
+            return;
+        }
+
+        JsonObject json = new JsonObject();
+        json.addProperty("stats", store.stats());
+        json.addProperty("index", scopeParam.isBlank() ? store.indexTextAll()
+                : store.indexText(MemoryStore.Scope.parse(scopeParam, MemoryStore.Scope.WORLD)));
+        JsonArray files = new JsonArray();
+        java.util.List<MemoryStore.MemoryFile> list = scopeParam.isBlank() ? store.listAll()
+                : store.list(MemoryStore.Scope.parse(scopeParam, MemoryStore.Scope.WORLD));
+        for (MemoryStore.MemoryFile file : list) {
+            JsonObject item = new JsonObject();
+            item.addProperty("name", file.name());
+            item.addProperty("description", file.description());
+            item.addProperty("type", file.type());
+            item.addProperty("chars", file.chars());
+            files.add(item);
+        }
+        json.add("files", files);
+        respond(channel, HttpResponseStatus.OK, json);
+    }
+
+    private static String param(QueryStringDecoder query, String key) {
+        if (query == null || !query.parameters().containsKey(key) || query.parameters().get(key).isEmpty()) {
+            return "";
+        }
+        return query.parameters().get(key).get(0);
     }
 
     private static java.util.concurrent.ThreadFactory daemonFactory(String name) {
@@ -227,7 +364,7 @@ public final class BridgeServer {
                 JsonObject welcome = new JsonObject();
                 welcome.addProperty("type", "welcome");
                 welcome.addProperty("role", "aiplayer");
-                welcome.addProperty("version", "0.1.0");
+                welcome.addProperty("version", modVersion);
                 welcome.addProperty("auth", true);
                 sendWs(ctx.channel(), welcome);
             }
@@ -264,6 +401,9 @@ public final class BridgeServer {
             JsonObject json = new JsonObject();
             json.addProperty("name", "AI Player bridge");
             json.addProperty("websocket", "/ws");
+            json.addProperty("prompt", "/prompt?token=...（完整系统提示词 + 工具 + 操作说明）");
+            json.addProperty("memory", "/memory?token=...[&scope=world|global][&name=...]（长期记忆）");
+            json.addProperty("status", "/status?token=...");
             json.addProperty("tools", "/tools?token=...");
             json.addProperty("call", "POST /call {token,name,args}");
             json.addProperty("ask", "POST /ask {token,text}");
@@ -274,6 +414,24 @@ public final class BridgeServer {
 
         if ("/mcp".equals(path)) {
             handleMcp(channel, request, query);
+            return;
+        }
+
+        if (HttpMethod.GET.equals(method) && "/prompt".equals(path)) {
+            if (!authorized(channel, request, query)) {
+                respond(channel, HttpResponseStatus.UNAUTHORIZED, error("token 不对"));
+                return;
+            }
+            respond(channel, HttpResponseStatus.OK, promptPayload());
+            return;
+        }
+
+        if (HttpMethod.GET.equals(method) && "/memory".equals(path)) {
+            if (!authorized(channel, request, query)) {
+                respond(channel, HttpResponseStatus.UNAUTHORIZED, error("token 不对"));
+                return;
+            }
+            handleMemory(channel, query);
             return;
         }
 
@@ -297,11 +455,15 @@ public final class BridgeServer {
                 json.addProperty("bot", config.get().botName);
                 json.addProperty("busy", busy.getAsBoolean());
                 json.addProperty("clients", clientCount());
+                json.addProperty("prompt", "/prompt");
+                json.addProperty("memory", "/memory");
+                json.addProperty("tools", "/tools");
                 try {
                     json.addProperty("world", worldState.get());
                 } catch (Throwable t) {
                     json.addProperty("world", "读不到：" + rootMessage(t));
                 }
+                json.add("memorySummary", memorySummary());
                 respond(channel, HttpResponseStatus.OK, json);
             });
             return;
@@ -451,6 +613,8 @@ public final class BridgeServer {
             case "ping" -> CompletableFuture.completedFuture(rpcResult(id, new JsonObject()));
             case "tools/list" -> CompletableFuture.completedFuture(rpcResult(id, mcpTools()));
             case "tools/call" -> mcpCall(id, params);
+            case "resources/list" -> CompletableFuture.completedFuture(rpcResult(id, mcpResources()));
+            case "resources/read" -> CompletableFuture.completedFuture(mcpReadResource(id, params));
             default -> CompletableFuture.completedFuture(rpcError(id, -32601, "没有这个方法：" + method));
         };
     }
@@ -463,17 +627,108 @@ public final class BridgeServer {
         JsonObject toolsCapability = new JsonObject();
         toolsCapability.addProperty("listChanged", false);
         capabilities.add("tools", toolsCapability);
+        JsonObject resourcesCapability = new JsonObject();
+        resourcesCapability.addProperty("subscribe", false);
+        resourcesCapability.addProperty("listChanged", false);
+        capabilities.add("resources", resourcesCapability);
         result.add("capabilities", capabilities);
         JsonObject serverInfo = new JsonObject();
         serverInfo.addProperty("name", "aiplayer");
-        serverInfo.addProperty("version", "0.1.0");
+        serverInfo.addProperty("version", modVersion);
         result.add("serverInfo", serverInfo);
-        result.addProperty("instructions", """
-                这是 Minecraft 服务器里假玩家的 MCP 工具端点。坐标是原版世界坐标（x/y/z，y 是高度）。
-                先用只读工具看清状态再动手；工具结果里的 isError=true 表示这次没成功。
-                移动、挖掘、攻击会等动作执行完才返回，不要重复调用同一个正在执行的动作。
-                """);
+        result.addProperty("instructions", guideText()
+                + "\n另外可以用 resources/list、resources/read 直接读 prompt://system、state://current、"
+                + "memory://global/index、memory://world/index 和 memory://<scope>/<名字>。");
         return result;
+    }
+
+    /** MCP 资源：完整提示词、当前状态、两级记忆索引和每个记忆文件。 */
+    private JsonObject mcpResources() {
+        JsonArray array = new JsonArray();
+        array.add(resource("prompt://system", "system-prompt", "内置 AI 现在用的完整系统提示词"));
+        array.add(resource("state://current", "current-state", "当前世界状态、任务和最近事件"));
+        if (MemoryStore.ready()) {
+            MemoryStore store = MemoryStore.get();
+            array.add(resource("memory://global/index", "memory-global-index", "全局记忆索引"));
+            for (MemoryStore.MemoryFile file : store.list(MemoryStore.Scope.GLOBAL)) {
+                if (array.size() >= 80) {
+                    break;
+                }
+                array.add(resource("memory://global/" + file.name(), file.name(),
+                        "全局记忆：" + file.description()));
+            }
+            if (store.hasWorld()) {
+                array.add(resource("memory://world/index", "memory-world-index", "本世界记忆索引"));
+                for (MemoryStore.MemoryFile file : store.list(MemoryStore.Scope.WORLD)) {
+                    if (array.size() >= 80) {
+                        break;
+                    }
+                    array.add(resource("memory://world/" + file.name(), file.name(),
+                            "本世界记忆：" + file.description()));
+                }
+            }
+        }
+        JsonObject result = new JsonObject();
+        result.add("resources", array);
+        return result;
+    }
+
+    private static JsonObject resource(String uri, String name, String description) {
+        JsonObject item = new JsonObject();
+        item.addProperty("uri", uri);
+        item.addProperty("name", name);
+        item.addProperty("description", description);
+        item.addProperty("mimeType", "text/markdown");
+        return item;
+    }
+
+    private JsonObject mcpReadResource(JsonElement id, JsonObject params) {
+        String uri = params.has("uri") ? params.get("uri").getAsString() : "";
+        String text;
+        if ("prompt://system".equals(uri)) {
+            try {
+                text = prompt.get();
+            } catch (Throwable t) {
+                text = "读不到：" + rootMessage(t);
+            }
+        } else if ("state://current".equals(uri)) {
+            try {
+                text = worldState.get();
+            } catch (Throwable t) {
+                text = "读不到：" + rootMessage(t);
+            }
+        } else if (uri.startsWith("memory://")) {
+            if (!MemoryStore.ready()) {
+                return rpcError(id, -32603, "记忆系统还没初始化");
+            }
+            String rest = uri.substring("memory://".length());
+            MemoryStore store = MemoryStore.get();
+            if ("global/index".equals(rest) || "global".equals(rest)) {
+                text = store.indexText(MemoryStore.Scope.GLOBAL);
+            } else if ("world/index".equals(rest) || "world".equals(rest)) {
+                text = store.indexText(MemoryStore.Scope.WORLD);
+            } else {
+                int slash = rest.indexOf('/');
+                String scopeName = slash < 0 ? "world" : rest.substring(0, slash);
+                String name = slash < 0 ? rest : rest.substring(slash + 1);
+                MemoryStore.Scope scope = MemoryStore.Scope.parse(scopeName, MemoryStore.Scope.WORLD);
+                text = store.read(scope, name);
+                if (text.startsWith("没有这个记忆")) {
+                    return rpcError(id, -32602, text);
+                }
+            }
+        } else {
+            return rpcError(id, -32602, "没有这个资源：" + uri);
+        }
+        JsonObject content = new JsonObject();
+        content.addProperty("uri", uri);
+        content.addProperty("mimeType", "text/markdown");
+        content.addProperty("text", text == null ? "" : text);
+        JsonArray contents = new JsonArray();
+        contents.add(content);
+        JsonObject result = new JsonObject();
+        result.add("contents", contents);
+        return rpcResult(id, result);
     }
 
     private JsonObject mcpTools() {
